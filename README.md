@@ -1,117 +1,126 @@
-# 荔湾区大风风险图 · 代码仓库（公开版）
+# Liwan Wind Risk Map — Source Code (Public Edition)
 
-本仓库收录「荔湾区大风风险识别系统」各版本的**源代码**（不含数据、二进制与内部文档）。
+Source code for the **Liwan District Wind Hazard Identification System** (Guangzhou, China),
+covering every released version. This repository contains **code only** — no datasets,
+no binaries, no internal documentation.
 
-> ⚠️ 本仓库**只包含代码**。城市建筑模型（shp）、树木倒伏点位、预烘焙瓦片、计算域产物、
-> 账号表等**均未包含**，详见 [DATA.md](DATA.md)。
+> ⚠️ **This repository does not ship any business data.** Building footprints (shapefiles),
+> tree-failure point data, pre-baked tiles, domain artefacts and the account table are all
+> excluded. See [DATA.md](DATA.md).
 
-## 版本目录
+## Interface
 
-| 目录 | 说明 | 状态 |
+### Sign-in (separate user / administrator entries)
+
+![Sign-in page](docs/screenshots/01-login.png)
+
+### 3D map (wind field + building blocks + tree-failure markers)
+
+![3D map](docs/screenshots/02-map.jpg)
+
+> Basemap © AMap (Gaode). Shown for illustration only; at runtime you must supply your own
+> API key, otherwise the application falls back to a no-basemap mode.
+
+### Administration console (V3.0)
+
+| Account management | Reference-archive management |
+|---|---|
+| ![Accounts](docs/screenshots/03-admin-accounts.png) | ![Archives](docs/screenshots/04-admin-history.png) |
+
+## Version directories
+
+| Directory | Description | Status |
 |---|---|---|
-| `v1.0-old-site/` | 旧站（PyQGIS + UMEP URock 版） | 归档 |
-| `v2.0-new-site/` | 新站首版（自有引擎：run_prod.sh + H2GIS/JTS + numba） | 归档 |
-| `v2.1-new-site-20261105/` | 出图工作台 / 建筑掩膜 / 风险区域图 | 归档 |
-| `v2.2-new-site-20261111/` | 风速图与风险区域图拆分、4 套配色、DPI 自定义 | 归档 |
-| `v2.3-new-site-20261125/` | 风速参考高度、风廓线三选一、倒伏树木点位出图 | 归档 |
-| `v3.0-new-site-20261208/` | 管理员系统、存储保留策略、前端性能优化、可选 WebGL 后端 | 当前 |
+| `v1.0-old-site/` | Legacy site (PyQGIS + UMEP URock) | archived |
+| `v2.0-new-site/` | First release on the in-house engine (run_prod.sh + H2GIS/JTS + numba) | archived |
+| `v2.1-new-site-20261105/` | Plot workbench, building-outline mask, risk-area map | archived |
+| `v2.2-new-site-20261111/` | Separate wind-speed / risk-area documents, four colour schemes, custom DPI | archived |
+| `v2.3-new-site-20261125/` | Configurable reference height, three wind-profile types, tree marker layer in plots | archived |
+| `v3.0-new-site-20261208/` | Administration system, storage-retention policy, front-end performance work, optional WebGL renderer | current |
 
-每个版本目录内结构一致：
+Every version directory follows the same layout:
 
 ```
-app/server/     后端（Python 标准库 HTTP 服务 + GDAL/URock 适配层）
-app/web/        前端（原生 JS + Canvas2D，v3.0 起含可选 WebGL 后端）
-engine/tests/   引擎调用与校验脚本（run_prod.sh / halo_run.py / 对比脚本）
-engine/src/compat/  兼容层
-deploy/         systemd / 环境变量模板
-install.sh / check_env.sh / smoke_test.sh   部署与自检脚本
+app/server/         HTTP service (Python standard library) + GDAL/URock adapters
+app/web/            Front end (vanilla JS + Canvas2D; optional WebGL backend since v3.0)
+engine/tests/       Engine invocation and validation scripts
+engine/src/compat/  Compatibility shims
+deploy/             systemd unit and environment templates
+install.sh / check_env.sh / smoke_test.sh
 ```
 
-## 界面截图
+## Data
 
-### 登录（用户 / 管理员双入口）
+No business data is included. When data is missing:
 
-![登录页](docs/screenshots/01-login.png)
+- `/api/domain/prepare` returns **409** with an explicit "public code edition, no building/tree
+  data" message instead of raising a GDAL error;
+- the tree-marker layer degrades silently (console warning only);
+- the WebGL renderer (`?renderer=webgl`) falls back to Canvas 2D when tiles are absent.
 
-### 3D 地图（风场 + 建筑体块 + 倒伏树木点位）
+What data is required, where to put it and how the code behaves without it is documented in
+[DATA.md](DATA.md).
 
-![地图](docs/screenshots/02-map.jpg)
+## Third-party components
 
-> 地图底图 © 高德地图，此处仅作界面示意；程序运行时需自行配置 Key，未配置则降级为无底图模式。
+The following components are **not** included and must be obtained separately:
 
-### 管理后台（V3.0）
-
-| 账号管理 | 历史记录管理 |
-|---|---|
-| ![账号管理](docs/screenshots/03-admin-accounts.png) | ![历史记录](docs/screenshots/04-admin-history.png) |
-
-## 数据说明（重要）
-
-本仓库**不含**任何业务数据。缺少数据时：
-
-- `/api/domain/prepare` 会返回 409，并提示"本仓库是公开代码版，不含城市建筑/树木数据"；
-- 前端树木点位图层会静默降级（仅告警，不影响其它图层）；
-- WebGL 后端（`?renderer=webgl`）因缺少瓦片会自动回退到 Canvas 2D。
-
-需要自行准备的数据与放置位置见 [DATA.md](DATA.md)。
-
-## 第三方组件
-
-以下组件**未包含**在本仓库中，需要自行获取：
-
-| 组件 | 用途 | 许可 |
+| Component | Purpose | Licence |
 |---|---|---|
-| **UMEP URock**（`engine/src/URock`） | 风场求解内核 | GPL-3.0（UMEP 项目） |
-| **H2GIS / urock_pack.jar** | 引擎依赖的 Java 库 | 见其原始许可 |
+| **UMEP URock** (`engine/src/URock`) | Wind-field solver | GPL-3.0 (UMEP project) |
+| **H2GIS / urock_pack.jar** | Java dependencies of the solver | see upstream |
 
-本仓库中的 `engine/tests/*` 是**调用这些组件的胶水代码**；没有上述组件时无法实际计算。
+The scripts under `engine/tests/` are our glue code that drives those components. Actual
+computation requires installing UMEP/URock yourself.
 
-## 配置与密钥
+## Configuration and secrets
 
-所有密钥、口令、服务器地址都用占位符表示：
+All keys, passwords and server addresses are replaced by placeholders:
 
-| 占位符 | 含义 |
+| Placeholder | Meaning |
 |---|---|
-| `<REDACTED:LW_AMAP_KEY>` / `<REDACTED:LW_AMAP_SECURITY>` | 高德地图 JS Key 与安全密钥 |
-| `<REDACTED:LW_SESSION_SECRET>` | 会话签名密钥 |
-| `CHANGE_ME_LOGIN_PASSWORD` | 旧版单账号口令兜底（已被 users.json 取代） |
-| `<SERVER_IP>` | 服务器地址 |
+| `<REDACTED:LW_AMAP_KEY>` / `<REDACTED:LW_AMAP_SECURITY>` | AMap JS key and security code |
+| `<REDACTED:LW_SESSION_SECRET>` | Session-signing secret |
+| `CHANGE_ME_LOGIN_PASSWORD` | Legacy single-account fallback (superseded by users.json) |
+| `<SERVER_IP>` | Server address |
 
-部署时通过 `install.sh` 参数或 `.env` 注入真实值，**不要把真实密钥提交回仓库**。
+Inject real values via `install.sh` arguments or `.env` at deployment time.
+**Never commit real keys back to the repository.**
 
-## 许可与致谢
+> Note: the product UI is in Chinese (it targets a Chinese district authority). Only the
+> repository documentation is in English.
 
-### 本仓库代码
+## Licence and acknowledgements
 
-本仓库**自有代码**（`app/`、`deploy/`、`install.sh` 等部署脚本、`engine/tests/` 下的调用与校验脚本、
-`tools/`、文档）采用 **MIT License**，见 [LICENSE](LICENSE)。
+### Our code
 
-也就是说：任何人都可以自由使用、修改、再发布、商用，只需保留版权声明与许可声明。
+All code written for this project (`app/`, `deploy/`, the scripts under `engine/tests/`,
+`tools/`, and this documentation) is released under the **MIT License** — see [LICENSE](LICENSE).
+You may use, modify, redistribute and sell it, provided the copyright and licence notices
+are retained.
 
-### 第三方组件（不包含在本仓库）
+### Third-party components (not included here)
 
-本项目的风场计算依赖 **URock** —— UMEP（Urban Multi-scale Environmental Predictor）的
-城市风场模型插件：
+The wind-field computation relies on **URock**, the urban wind model of UMEP
+(Urban Multi-scale Environmental Predictor):
 
-| 项 | 说明 |
+| Item | Details |
 |---|---|
-| 作者 | Jérémy Bernard、Fredrik Lindberg、Sandro Oswald |
-| 论文 | *URock 2023a: an open-source GIS-based wind model for complex urban settings*，GMD 16, 5703–5727, 2023，<https://doi.org/10.5194/gmd-16-5703-2023> |
-| 源码 | <https://github.com/UMEP-dev/UMEP-processing>（UMEP 项目） |
-| 数据与论文复现包 | <https://doi.org/10.5281/zenodo.7681245> |
-| 许可 | **GNU GPL-3.0**（UMEP 与 UMEP for Processing 均使用 GPL-3） |
+| Authors | Jérémy Bernard, Fredrik Lindberg, Sandro Oswald |
+| Paper | *URock 2023a: an open-source GIS-based wind model for complex urban settings*, GMD 16, 5703–5727, 2023 — <https://doi.org/10.5194/gmd-16-5703-2023> |
+| Source | <https://github.com/UMEP-dev/UMEP-processing> |
+| Data / reproducibility package | <https://doi.org/10.5281/zenodo.7681245> |
+| Licence | **GNU GPL-3.0** |
 
-**URock 是开源可改的**，但因为是 GPL-3（强著佐权）：
+URock is open source and may be modified freely, but it is GPL-3 (strong copyleft):
 
-- ✅ 可以自由使用、修改、分发，包括商用；
-- ⚠️ 如果你**分发修改后的 URock / UMEP**，必须同样以 GPL-3 发布并附源码与许可声明；
-- ⚠️ 本仓库的 MIT 只覆盖**我自己的代码**；你把 URock 与本仓库代码组合再分发时，
-  整体要遵守 GPL-3。
+- ✅ free to use, modify and redistribute, including commercially;
+- ⚠️ if you distribute a modified URock/UMEP, that distribution must also be GPL-3, with
+  complete source and the original notices;
+- ⚠️ the MIT licence above covers **our code only**; if you redistribute a bundle that
+  includes URock together with this code, the bundle must comply with GPL-3.
 
-本仓库**没有**包含 `engine/src/URock` 与 H2GIS 的 jar：一是合规，二是体积。
-`engine/tests/*` 是调用它们的胶水代码，运行前需要自行安装 UMEP/URock。
+## Security
 
-## 安全
-
-仓库内不含任何真实密钥、口令、内网地址或用户数据（已逐文件核查）。
-如发现遗漏，请提 issue，我会尽快处理。
+This repository contains no real keys, passwords, internal addresses or user data
+(verified file by file). If you spot something that was missed, please open an issue.
