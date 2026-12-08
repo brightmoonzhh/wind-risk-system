@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理后台 · 荔湾大风风险图</title>
+<link rel="stylesheet" href="/static/admin.css?v=20261205a">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">荔</span>
+    <strong>荔湾区大风风险图</strong>
+    <span class="tag">管理后台</span>
+  </div>
+  <div class="right">
+    <span id="who" class="who"></span>
+    <button id="btn-logout" class="btn ghost">退出登录</button>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="side">
+    <button class="nav-item active" data-view="accounts">账号管理</button>
+    <button class="nav-item" data-view="history">历史记录管理</button>
+  </nav>
+
+  <main class="main">
+    <!-- 账号管理 -->
+    <section id="view-accounts" class="view">
+      <div class="view-head">
+        <h2>账号管理</h2>
+        <button id="btn-new-user" class="btn">＋ 新建账号</button>
+      </div>
+      <table class="tbl">
+        <thead>
+          <tr><th style="width:180px">账号</th><th style="width:90px">角色</th>
+              <th style="width:170px">创建时间</th><th style="width:170px">最近改密</th>
+              <th>操作</th></tr>
+        </thead>
+        <tbody id="users-body"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </section>
+
+    <!-- 历史记录管理 -->
+    <section id="view-history" class="view hidden">
+      <div class="view-head">
+        <h2>历史记录管理（参考档）</h2>
+        <button id="btn-refresh-hist" class="btn ghost">刷新</button>
+      </div>
+      <p class="hint">这里列出所有参考档（按参数归组）。删除会同时删掉：结果目录、派生档、
+        用户端历史记录；存储自动清理删掉的参考档也会从这里一起消失。</p>
+      <table class="tbl">
+        <thead>
+          <tr><th style="width:190px">参数</th><th style="width:90px">调用次数</th>
+              <th style="width:100px">占用</th><th style="width:170px">最后使用</th>
+              <th style="width:170px">创建时间</th><th>操作</th></tr>
+        </thead>
+        <tbody id="hist-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </section>
+  </main>
+</div>
+
+<!-- 弹窗 -->
+<div id="dlg" class="dlg hidden">
+  <div class="dlg-card">
+    <h3 id="dlg-title">操作</h3>
+    <div id="dlg-body"></div>
+    <div class="dlg-foot">
+      <button id="dlg-cancel" class="btn ghost">取消</button>
+      <button id="dlg-ok" class="btn">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/admin.js?v=20261205a"></script>
+</body>
+</html>

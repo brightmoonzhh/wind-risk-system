@@ -1,0 +1,21 @@
+[Unit]
+Description=LIWAN Wind Risk Web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@RUN_USER@
+Group=@RUN_USER@
+WorkingDirectory=@SITE_ROOT@
+EnvironmentFile=@SITE_ROOT@/.env
+ExecStart=@VENV_PY@ -u app/server/http_server.py
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=5
+StandardOutput=append:@SITE_ROOT@/logs/web.log
+StandardError=append:@SITE_ROOT@/logs/web.err.log
+
+[Install]
+WantedBy=multi-user.target

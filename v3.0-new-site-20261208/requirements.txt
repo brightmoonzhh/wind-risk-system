@@ -1,0 +1,29 @@
+# LIWAN 风风险图 · Python 依赖
+# 版本按 2026-11-25 线上可运行 venv 逐一 pin —— 离线部署要求可复现，不要放宽成范围。
+# 系统层前置（pip 装不了）：libgdal-dev 3.4.1（GDAL 版本必须与下面 GDAL== 一致）、OpenJDK 17。
+# 注意：PyPI 没有 GDAL 的 manylinux 轮子，离线安装需先在有网机器上 `pip wheel GDAL==3.4.1`。
+
+# ---- 数值与地理基础 ----
+numpy==2.4.4
+numba==0.64.0
+pyproj==3.8.0
+pyogrio==0.13.0
+psutil==7.2.2
+
+# ---- 引擎（URock）模块级 import：少一个引擎就起不来 ----
+pandas==3.0.2
+shapely==2.1.2
+geopandas==1.2.0
+netCDF4==1.7.5
+packaging==26.3
+urllib3==2.8.0
+
+# ---- GDAL 的 Python 绑定（提供 osgeo）；版本必须等于系统 libgdal ----
+GDAL==3.4.1
+
+# ---- 后端出图/缩略图（gdal_ops 里的 PIL）----
+Pillow==13.0.0
+
+# ---- 引擎通过 JPype 在进程内起 H2GIS（需要系统 JDK 17）----
+JPype1==1.7.1
+JayDeBeApi==1.2.3

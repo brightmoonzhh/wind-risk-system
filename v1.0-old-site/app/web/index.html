@@ -1,0 +1,355 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>荔湾区大风风险图 · URock 风场模拟</title>
+
+<!-- 渲染：自带墨卡托投影 + Canvas 逐格绘制（全部在前端完成）。
+     底图（高德）是可选的视觉参考，加载失败也不影响风场显示。
+     脚本带 ?v= 版本号：调试期间改前端后必须让浏览器重新下载。 -->
+<link rel="stylesheet" href="/static/style.css?v=20261029j">
+</head>
+<body>
+
+<header id="navbar">
+  <div class="nav-brand">
+    <span class="nav-logo">荔</span>
+    <span class="nav-title">荔湾区大风风险图</span>
+    <span class="nav-badge">内部测试 · 测试环境</span>
+  </div>
+  <nav class="nav-tabs">
+    <button class="nav-tab active" data-view="current">当前风场</button>
+    <button class="nav-tab" data-view="tile">小区精算</button>
+    <button class="nav-tab" data-view="history">历史记录</button>
+  </nav>
+</header>
+
+<div id="app">
+
+  <aside id="sidebar" class="view view-current">
+    <section class="panel">
+      <h2>风况输入</h2>
+
+      <div class="field">
+        <label for="speed">风速（参考高度 10 m）</label>
+        <div class="row">
+          <input type="range" id="speed-range" min="0" max="40" step="0.5" value="10">
+          <input type="number" id="speed" min="0" max="80" step="0.5" value="10">
+          <span class="unit">m/s</span>
+        </div>
+        <div class="hint">对应蒲福风级 <b id="beaufort">5</b> 级</div>
+      </div>
+
+      <div class="field">
+        <label>风向（来向，0° = 北，顺时针）</label>
+        <div class="compass">
+          <div class="compass-dial" id="compass">
+            <span class="dir n">N</span><span class="dir e">E</span>
+            <span class="dir s">S</span><span class="dir w">W</span>
+            <div class="needle" id="needle"></div>
+          </div>
+
+          <div class="compass-input">
+            <!-- 十进制度（默认）：步进 1°，也可直接敲小数 -->
+            <div class="dir-mode" id="dir-dec">
+              <input type="number" id="direction" min="0" max="359.99" step="1" value="180">
+              <span class="unit">°</span>
+            </div>
+            <!-- 度分秒 -->
+            <div class="dir-mode hidden" id="dir-dms">
+              <input type="number" id="dir-dd" min="0" max="359" step="1" value="180">
+              <span class="unit">°</span>
+              <input type="number" id="dir-mm" min="0" max="59" step="1" value="0">
+              <span class="unit">′</span>
+              <input type="number" id="dir-ss" min="0" max="59" step="1" value="0">
+              <span class="unit">″</span>
+            </div>
+            <button type="button" id="dir-mode-toggle" class="linkbtn">切换度分秒</button>
+          </div>
+        </div>
+        <div class="dir-name" id="dir-hint">南风</div>
+      </div>
+
+      <div class="field">
+        <label>计算参数</label>
+
+        <div class="slider-row">
+          <span class="seg-label">水平分辨率</span>
+          <input type="range" id="res-range" min="5" max="20" step="1" value="15">
+          <span class="slider-val" id="res-val">15 m</span>
+        </div>
+        <div class="slider-row">
+          <span class="seg-label">垂直分辨率</span>
+          <input type="range" id="dz-range" min="2" max="10" step="1" value="3">
+          <span class="slider-val" id="dz-val">3 m</span>
+        </div>
+        <div class="slider-row">
+          <span class="seg-label">建筑封顶</span>
+          <input type="range" id="cap-range" min="90" max="150" step="10" value="150">
+          <span class="slider-val" id="cap-val">150 m</span>
+        </div>
+        <div class="hint small" id="cap-hint"></div>
+      </div>
+
+      <div class="est" id="est">
+        <div class="est-line">
+          <span class="est-label">预计耗时</span>
+          <span class="est-value" id="est-time">—</span>
+        </div>
+        <div class="est-meta" id="est-meta">按当前参数估算</div>
+      </div>
+
+      <button id="run" class="primary">开始计算</button>
+      <div class="hint small" id="cache-hint"></div>
+    </section>
+
+    <section class="panel">
+      <h2>显示</h2>
+      <label class="toggle">
+        <input type="checkbox" id="show-buildings" checked>
+        <span>3D 城市建筑模型</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="show-wind" checked>
+        <span>风场格子（1.5 m 行人高度）</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="show-trees" checked>
+        <span>历史树木倒伏点位 <span id="tree-count" class="hint-inline"></span></span>
+      </label>
+
+      <div class="field" id="basemap-field">
+        <label>底图</label>
+        <div class="basemap-list" id="basemap-list"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>计算进度</h2>
+      <div id="status" class="status idle">
+        <div class="status-line"><span id="status-text">等待输入</span></div>
+        <div class="progress"><div class="bar" id="progress-bar"></div></div>
+        <div class="hint small" id="status-meta"></div>
+        <!-- 取消：仅在任务排队/运行中显示（两次点击确认，避免误触） -->
+        <button id="cancel" class="secondary danger hidden">取消计算</button>
+      </div>
+      <details id="log-wrap" class="hidden">
+        <summary>计算日志</summary>
+        <pre id="log"></pre>
+      </details>
+    </section>
+
+    <section class="panel" id="result-panel">
+      <h2>结果统计</h2>
+      <div id="stats-empty" class="hint">尚无结果</div>
+      <div id="stats" class="hidden">
+        <table class="kv">
+          <tr><td>行人高度最大风速</td><td><b id="s-hws">—</b> m/s</td></tr>
+          <tr><td>最大阵风（×<span id="s-gf">1.5</span>）</td><td><b id="s-gust">—</b> m/s</td></tr>
+          <tr><td>域内平均</td><td><b id="s-mean">—</b> m/s</td></tr>
+          <tr><td>高风险面积占比</td><td><b id="s-high">—</b> %</td></tr>
+          <tr><td>有效格子</td><td><b id="s-cells">—</b></td></tr>
+          <tr><td>投入计算耗时</td><td><b id="s-time">—</b> s</td></tr>
+        </table>
+        <h3>分级面积占比</h3>
+        <div id="level-bars"></div>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="domain-panel">
+      <h2>计算域</h2>
+      <div id="domain-info" class="hint">加载中…</div>
+      <button id="prepare" class="secondary hidden">准备计算域</button>
+    </section>
+
+  </aside>
+
+  <aside id="tile-sidebar" class="view view-tile hidden">
+    <section class="panel">
+      <h2>小区级精算</h2>
+      <div class="hint small">
+        在地图上<b>拖出一个矩形</b>，对这一小块做 <b>4 m</b> 网格的精细风场计算
+        （主库全区是 15 m）。边长上限 1 km。
+      </div>
+      <button id="tile-draw" class="secondary">开始框选</button>
+      <button id="tile-clear" class="secondary">清除选区</button>
+    </section>
+
+    <section class="panel">
+      <h2>风况</h2>
+      <div class="field">
+        <label for="tile-speed">风速（参考高度 10 m）</label>
+        <div class="row">
+          <input type="range" id="tile-speed-range" min="0" max="40" step="0.5" value="10">
+          <input type="number" id="tile-speed" min="0" max="80" step="0.5" value="10">
+          <span class="unit">m/s</span>
+        </div>
+      </div>
+      <div class="field">
+        <label for="tile-direction">风向（来向）</label>
+        <div class="row">
+          <input type="number" id="tile-direction" min="0" max="360" step="5" value="180">
+          <span class="unit">°</span>
+          <span class="hint" id="tile-dir-hint">南风</span>
+        </div>
+      </div>
+      <div class="field">
+        <label for="tile-cap">建筑高度封顶：<b id="tile-cap-val">—</b> m</label>
+        <input type="range" id="tile-cap" min="10" max="150" step="5" value="60" disabled>
+        <div class="hint small" id="tile-cap-hint">
+          封顶越低算得越快。上限 = 选区内的最高建筑。
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>显示</h2>
+      <label class="toggle">
+        <input type="checkbox" id="tile-show-buildings" checked>
+        <span>3D 城市建筑模型</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="tile-show-wind" checked>
+        <span>风场格子（1.5 m 行人高度）</span>
+      </label>
+      <div class="hint small">
+        框选期间会自动切到<b>正俯视</b>视角，否则带俯仰时框出的范围会偏；
+        出结果后自动恢复 3D 视角。
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>规模与预计耗时</h2>
+      <div id="tile-est" class="hint">先在地图上拖一个矩形</div>
+      <div id="tile-est-table" class="hidden">
+        <table class="kv">
+          <tr><td>选区尺寸</td><td><b id="t-size">—</b></td></tr>
+          <tr><td id="t-area-label">面积</td><td><b id="t-area">—</b> ha</td></tr>
+          <tr><td>块内建筑</td><td><b id="t-bld">—</b> 栋</td></tr>
+          <tr><td>块内最高建筑</td><td><b id="t-hmax">—</b> m</td></tr>
+          <tr><td>3D 网格</td><td><b id="t-grid">—</b></td></tr>
+          <tr><td>3D 单元</td><td><b id="t-cells">—</b></td></tr>
+          <tr><td>预计耗时</td><td><b id="t-sec">—</b> 秒</td></tr>
+        </table>
+        <div class="hint small hidden" id="t-grid-note"></div>
+        <div class="hint small" id="t-note"></div>
+      </div>
+      <button id="tile-run" class="primary" disabled>开始精算</button>
+      <div class="hint small" id="tile-status"></div>
+    </section>
+
+    <section class="panel" id="tile-result-panel">
+      <h2>精算结果</h2>
+      <div id="tile-result-empty" class="hint">尚无精算结果</div>
+      <div id="tile-result" class="hidden">
+        <table class="kv">
+          <tr><td>行人高度最大风速</td><td><b id="tr-hws">—</b> m/s</td></tr>
+          <tr><td>最大阵风（×1.5）</td><td><b id="tr-gust">—</b> m/s</td></tr>
+          <tr><td>域内平均</td><td><b id="tr-mean">—</b> m/s</td></tr>
+          <tr><td>高风险面积占比</td><td><b id="tr-high">—</b> %</td></tr>
+          <tr><td>有效格子</td><td><b id="tr-cells">—</b> 个（4 m）</td></tr>
+          <tr><td>实际耗时</td><td><b id="tr-time">—</b> s</td></tr>
+        </table>
+        <h3>分级面积占比</h3>
+        <div id="tile-level-bars"></div>
+        <label class="toggle" style="margin-top:10px">
+          <input type="checkbox" id="tile-show-main">
+          <span>同时显示主库 15 m 风场做对照</span>
+        </label>
+        <div class="hint small">
+          对照说明：主库是全区 15 m 口径，精算是本选区 4 m 口径，
+          两者网格不同、只适合看趋势，不能逐格比。
+        </div>
+      </div>
+    </section>
+
+    <footer class="disclaimer">
+      <div class="disclaimer-badge">精算结果 · 内部测试</div>
+      口径：URock 半经验模型，4 m 水平网格 / 3 m 垂直网格，建筑高度按你选的封顶值截断，
+      行人高度 1.5 m。结果<b>不是官方气象预警</b>。
+    </footer>
+  </aside>
+
+  <aside id="history-sidebar" class="view view-history hidden">
+    <section class="panel">
+      <h2>历史记录</h2>
+      <div class="hint small" id="history-count"></div>
+      <div id="history-list" class="history-list">
+        <div class="hint">加载中…</div>
+      </div>
+    </section>
+    <section class="panel">
+      <button id="history-refresh" class="secondary">刷新列表</button>
+      <button id="history-clear" class="secondary danger">清空历史</button>
+      <div class="hint small">
+        最多保留 <b>100</b> 条。历史条目只记录参数与摘要，
+        重现结果时按风向查预计算库、按风速比例缩放，因此几乎不占磁盘。
+      </div>
+    </section>
+  </aside>
+
+  <main id="map-wrap">
+    <div id="map-host"></div>
+
+    <!-- 框选工具栏：只在「小区精算」的选择模式下显示（左上角浮层） -->
+    <div id="select-toolbar" class="select-toolbar hidden">
+      <button class="stool active" id="tool-hand" title="拖动地图（不能框选）">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M7 11V5.5a1.5 1.5 0 0 1 3 0V11m0-1.5V4.8a1.5 1.5 0 0 1 3 0V11m0-1.2V5.6a1.5 1.5 0 0 1 3 0V12m0-2.2a1.5 1.5 0 0 1 3 0v4.4c0 3.4-2.4 6.3-6 6.3s-6-2.4-6-5.2v-3.6c0-1 .6-1.6 1.4-1.6.8 0 1.5.6 1.5 1.5V13"
+                fill="none" stroke="currentColor" stroke-width="1.6"
+                stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button class="stool" id="tool-poly" title="多边形框选：依次点击顶点，双击结束">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M12 3v18M3 12h18" fill="none" stroke="currentColor"
+                stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="2.4" fill="none" stroke="currentColor"
+                  stroke-width="1.6"/>
+        </svg>
+      </button>
+      <button class="stool" id="tool-shp" title="上传 SHP（zip 包）">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.6 2H19.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"
+                fill="none" stroke="currentColor" stroke-width="1.6"
+                stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <input type="file" id="shp-file" accept=".zip" class="hidden">
+      <!-- 工具右边的"输入要素名称"小框 -->
+      <span id="shp-name-box" class="shp-name" title="已加载的要素名称">未加载要素</span>
+    </div>
+
+    <div id="view-note" class="render-note hidden"></div>
+
+    <div id="legend" class="legend hidden">
+      <div class="legend-title">阵风风速（m/s）</div>
+      <div id="legend-items"></div>
+    </div>
+
+    <div id="hover-info" class="hover-info hidden"></div>
+
+    <div id="loading" class="loading hidden">
+      <div class="spinner"></div><span id="loading-text">读取风场数据…</span>
+    </div>
+
+    <div id="scale-note" class="scale-note">
+      每个方格 = 15 m × 15 m
+    </div>
+
+    <div id="render-badge" class="render-badge">
+      <span class="rb-dot" id="rb-dot"></span>
+      <span id="rb-text">初始化…</span>
+    </div>
+  </main>
+
+</div>
+
+<script src="/static/gcj.js?v=20261029j"></script>
+<script src="/static/map3d.js?v=20261029j"></script>
+<script src="/static/history.js?v=20261029j"></script>
+<script src="/static/tile.js?v=20261029j"></script>
+<script src="/static/app.js?v=20261029j"></script>
+</body>
+</html>

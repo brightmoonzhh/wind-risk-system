@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.log
+*.tmp
+.env
+data/
+work/
+app/web/tiles/

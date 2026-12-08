@@ -1,0 +1,196 @@
+/* ===========================================================================
+ * 出图工作台（风速图 / 风险区域图）—— 2026-11-03
+ * 独立覆盖层：#figure-screen，左侧工具栏 320px + 右侧预览
+ * 所有尺寸以 mm 计（纸张坐标），预览按容器缩放显示
+ * ========================================================================= */
+
+#figure-screen {
+  position: fixed; inset: 0; z-index: 9600;
+  display: none; flex-direction: column;
+  background: #0d141c; color: var(--fg);
+}
+#figure-screen.open { display: flex; }
+
+/* ---------------------------------------------------------------- 顶栏 */
+.fg-top {
+  flex: 0 0 48px; display: flex; align-items: center; gap: 14px;
+  padding: 0 16px; border-bottom: 1px solid var(--line);
+  background: #101a24;
+}
+.fg-top h1 {
+  font-size: 14px; font-weight: 600; letter-spacing: .08em; margin: 0;
+}
+.fg-top .fg-sub { font-size: 12px; color: var(--muted); }
+.fg-top .spacer { flex: 1; }
+.fg-top button { height: 30px; }
+
+/* ---------------------------------------------------------------- 主体 */
+.fg-body { flex: 1; display: flex; min-height: 0; }
+
+.fg-side {
+  flex: 0 0 320px; min-width: 320px; overflow-y: auto;
+  border-right: 1px solid var(--line); background: #0f1822;
+  padding: 12px 12px 40px;
+}
+.fg-sec { margin-bottom: 16px; }
+.fg-sec > h3 {
+  font-size: 11.5px; letter-spacing: .16em; color: var(--muted);
+  margin: 0 0 8px; font-weight: 500;
+}
+.fg-sec > h3 i { font-style: normal; color: var(--accent); margin-right: 6px; }
+
+.fg-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.fg-row label { font-size: 12px; color: var(--muted); min-width: 44px; }
+.fg-row select, .fg-row input[type="number"], .fg-row input[type="text"] {
+  height: 28px; background: #16212c; color: var(--fg);
+  border: 1px solid var(--line); border-radius: 5px; padding: 0 6px; font-size: 12px;
+}
+.fg-row input[type="number"] { width: 72px; }
+.fg-row select { flex: 1; min-width: 0; }
+
+.fg-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.fg-btns button {
+  height: 28px; padding: 0 10px; font-size: 12px;
+  background: #16212c; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 5px; cursor: pointer;
+}
+.fg-btns button:hover { border-color: var(--accent); color: var(--accent); }
+.fg-btns button.on { background: rgba(38,160,255,.16); border-color: var(--accent); color: var(--accent); }
+
+/* 等级表 */
+.fg-levels { display: flex; flex-direction: column; gap: 4px; }
+.fg-lv {
+  display: grid; grid-template-columns: 18px 1fr 52px 62px 22px;
+  align-items: center; gap: 4px; font-size: 12px;
+}
+.fg-lv .idx { color: var(--muted); font-size: 11px; text-align: right; }
+.fg-lv input[type="number"] { width: 100%; height: 26px; }
+.fg-lv input[type="color"] {
+  width: 100%; height: 26px; padding: 0; border: 1px solid var(--line);
+  border-radius: 5px; background: #16212c; cursor: pointer;
+}
+.fg-lv .del {
+  width: 20px; height: 20px; line-height: 1; border-radius: 4px; cursor: pointer;
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+}
+.fg-lv .del:hover { color: #ff6b6b; border-color: #ff6b6b; }
+.fg-lv-head {
+  display: grid; grid-template-columns: 18px 1fr 52px 62px 22px;
+  gap: 4px; font-size: 10.5px; color: var(--muted); margin-bottom: 2px;
+}
+.fg-lv-head span:nth-child(3) { text-align: center; }
+
+.fg-hint { font-size: 11px; color: var(--muted); line-height: 1.5; margin-top: 6px; }
+.fg-est {
+  font-size: 12px; color: var(--accent); margin-top: 6px;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+/* ---------------------------------------------------------------- 预览 */
+.fg-stage {
+  flex: 1; min-width: 0; position: relative; overflow: hidden;
+  background:
+    linear-gradient(45deg, #131b24 25%, transparent 25%) 0 0/16px 16px,
+    linear-gradient(-45deg, #131b24 25%, transparent 25%) 0 8px/16px 16px,
+    linear-gradient(45deg, transparent 75%, #131b24 75%) 8px -8px/16px 16px,
+    linear-gradient(-45deg, transparent 75%, #131b24 75%) -8px 0/16px 16px,
+    #182129;
+  display: flex; align-items: center; justify-content: center;
+}
+/* 画布铺满预览区，本身**透明**：纸张的白色/阴影/描边改在 canvas 里画，
+ * 这样缩放/平移时"一张纸"始终清楚（2026-11-05 用户反馈：纸的轮廓没了） */
+#fg-canvas {
+  display: block; background: transparent;
+  cursor: default;
+}
+.fg-badge {
+  position: absolute; left: 14px; bottom: 12px;
+  font-size: 11px; color: var(--muted);
+  background: rgba(10, 16, 22, .72); padding: 4px 8px; border-radius: 5px;
+}
+.fg-loading {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  gap: 10px; background: rgba(10, 16, 22, .82); font-size: 13px; color: var(--muted);
+}
+.fg-loading.hidden { display: none; }
+
+/* ---------------------------------------------------------------- 组件层 */
+#fg-canvas { cursor: default; touch-action: none; }
+#fg-canvas.picking { cursor: crosshair; }
+#fg-editor {
+  position: absolute; z-index: 5; display: none;
+  background: rgba(255, 255, 255, .92); color: #111;
+  border: 1.5px solid var(--accent); border-radius: 2px;
+  outline: none; overflow: hidden; white-space: pre-wrap;
+  box-shadow: 0 0 0 3px rgba(38, 160, 255, .18);
+  line-height: 1.25;
+}
+#fg-editor.on { display: block; }
+
+/* 选中组件的属性条 */
+.fg-props { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  padding: 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: #131e28; margin-bottom: 8px; }
+.fg-props.hidden { display: none; }
+.fg-props label { font-size: 11px; color: var(--muted); }
+.fg-props input[type="number"] { width: 58px; height: 26px; }
+.fg-props input[type="color"] { width: 34px; height: 26px; padding: 0;
+  border: 1px solid var(--line); border-radius: 5px; background: #16212c; }
+.fg-props button { height: 26px; padding: 0 8px; font-size: 11.5px;
+  background: #16212c; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 5px; cursor: pointer; }
+.fg-props button:hover { border-color: var(--accent); color: var(--accent); }
+.fg-props button.on { background: rgba(38,160,255,.16); border-color: var(--accent); color: var(--accent); }
+.fg-props .sep { width: 1px; height: 20px; background: var(--line); }
+/* 预览缩放条（2026-11-05）：画布铺满预览区，可滚轮缩放 / 空格或中键平移 */
+#fg-canvas { width: 100%; height: 100%; }
+#fg-canvas.panning { cursor: grabbing; }
+.fg-zoombar {
+  position: absolute; right: 14px; bottom: 12px; z-index: 6;
+  display: flex; align-items: center; gap: 4px;
+  background: rgba(10, 16, 22, .82); border: 1px solid var(--line);
+  border-radius: 7px; padding: 4px 6px;
+}
+.fg-zoombar button {
+  height: 24px; min-width: 26px; padding: 0 6px; font-size: 12px;
+  background: #16212c; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 5px; cursor: pointer;
+}
+.fg-zoombar button:hover { border-color: var(--accent); color: var(--accent); }
+#fg-zoom-info {
+  min-width: 44px; text-align: center; font-size: 11.5px; color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace;
+}
+/* 浮动字体工具条（2026-11-05）：编辑文字时贴着文本框显示，像 Word 的浮动栏 */
+#fg-fmtbar {
+  position: absolute; z-index: 7; display: flex; align-items: center; gap: 5px;
+  padding: 5px 8px; border-radius: 8px;
+  background: rgba(16, 24, 32, .96); border: 1px solid rgba(38, 160, 255, .45);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .5);
+  white-space: nowrap;
+}
+#fg-fmtbar.hidden { display: none; }
+#fg-fmtbar label { font-size: 11px; color: var(--muted); }
+#fg-fmtbar input[type="number"] {
+  width: 54px; height: 26px; background: #16212c; color: var(--fg);
+  border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; font-size: 12px;
+}
+#fg-fmtbar input[type="color"] {
+  width: 32px; height: 26px; padding: 0; border: 1px solid var(--line);
+  border-radius: 5px; background: #16212c; cursor: pointer;
+}
+#fg-fmtbar button {
+  height: 26px; min-width: 28px; padding: 0 6px; font-size: 12px;
+  background: #16212c; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 5px; cursor: pointer;
+}
+#fg-fmtbar button:hover { border-color: var(--accent); color: var(--accent); }
+#fg-fmtbar button.on { background: rgba(38,160,255,.18); border-color: var(--accent); color: var(--accent); }
+#fg-fmtbar .sep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
+
+/* 建筑模型勾选项 */
+.fg-check {
+  display: flex; align-items: center; gap: 7px; margin: 0 0 8px;
+  font-size: 12px; color: var(--fg); cursor: pointer;
+}
+.fg-check input { width: 14px; height: 14px; accent-color: var(--accent); }

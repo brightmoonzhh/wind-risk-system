@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>渲染器自检 · 荔湾大风风险图</title>
+<style>
+  body { margin: 0; padding: 24px; font: 14px/1.7 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #0b1219; color: #dfe8f2; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #8fa3b8; margin-bottom: 18px; }
+  table { border-collapse: collapse; margin: 10px 0 18px; }
+  td { padding: 4px 14px 4px 0; vertical-align: top; }
+  td:first-child { color: #8fa3b8; white-space: nowrap; }
+  code { background: #16202b; padding: 1px 6px; border-radius: 4px; color: #a9d0ff; }
+  .ok { color: #63d18a; font-weight: 600; }
+  .bad { color: #ff8a7a; font-weight: 600; }
+  .warn { color: #ffcf6b; font-weight: 600; }
+  button { background: #1d6fd0; color: #fff; border: 0; border-radius: 6px;
+           padding: 7px 14px; margin-right: 8px; cursor: pointer; font-size: 13px; }
+  button.ghost { background: #253241; }
+  .note { color: #8fa3b8; font-size: 12px; margin-top: 14px; }
+</style>
+</head>
+<body>
+<h1>渲染器自检</h1>
+<div class="sub">这个页面只做诊断，不加载风场数据。判定值直接来自浏览器。</div>
+<table id="t"></table>
+<div>
+  <button onclick="pick('webgl')">强制用 WebGL</button>
+  <button onclick="pick('canvas2d')">强制用 Canvas 2D</button>
+  <button class="ghost" onclick="pick('auto')">清除记忆（自动）</button>
+  <button class="ghost" onclick="location.reload()">重新检测</button>
+</div>
+<div class="note">
+  选择会写入本机 <code>localStorage['lw.renderer']</code>，只影响这台电脑、这个浏览器。<br>
+  站点也支持 URL 参数：<code>?renderer=webgl</code> / <code>?renderer=canvas2d</code>（优先级最高）。
+</div>
+<script>
+function probe() {
+  var out = { webgl2: false, webgl1: false, renderer: '', software: false, err: '' };
+  try {
+    var cv = document.createElement('canvas');
+    var gl = cv.getContext('webgl2');
+    if (gl) out.webgl2 = true; else gl = cv.getContext('webgl');
+    if (!gl) { out.err = '浏览器返回 null（被禁用或驱动不支持）'; return out; }
+    out.webgl1 = true;
+    var d = gl.getExtension('WEBGL_debug_renderer_info');
+    out.renderer = String((d && gl.getParameter(d.UNMASKED_RENDERER_WEBGL)) ||
+                          gl.getParameter(gl.RENDERER) || '');
+    out.software = /swiftshader|software|llvmpipe|mesa offscreen/i.test(out.renderer);
+    var lose = gl.getExtension('WEBGL_lose_context');
+    if (lose) lose.loseContext();
+  } catch (e) { out.err = String(e); }
+  return out;
+}
+function saved() {
+  try { return localStorage.getItem('lw.renderer') || ''; } catch (e) { return ''; }
+}
+function pick(v) {
+  try {
+    if (v === 'auto') localStorage.removeItem('lw.renderer');
+    else localStorage.setItem('lw.renderer', v);
+  } catch (e) {}
+  location.reload();
+}
+(function () {
+  var p = probe(), rows = [];
+  rows.push(['WebGL2', p.webgl2 ? '<span class="ok">可用</span>' : '<span class="bad">不可用</span>']);
+  rows.push(['WebGL1', p.webgl1 ? '<span class="ok">可用</span>' : '<span class="bad">不可用</span>']);
+  rows.push(['GPU', p.renderer ? '<code>' + p.renderer + '</code>' : '<span class="bad">未知</span>']);
+  rows.push(['加速方式', p.software
+      ? '<span class="warn">软件光栅（SwiftShader）—— WebGL 会比 Canvas 2D 慢，建议用 Canvas 2D</span>'
+      : (p.webgl1 ? '<span class="ok">硬件加速（推荐 WebGL）</span>' : '—')]);
+  if (p.err) rows.push(['错误', '<span class="bad">' + p.err + '</span>']);
+  var s = saved();
+  rows.push(['本机记忆', s ? '<code>' + s + '</code>' : '（未设置，自动判断）']);
+  rows.push(['本次 URL', '<code>' + location.search + '</code>' || '—']);
+  var t = document.getElementById('t');
+  rows.forEach(function (r) {
+    var tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + r[0] + '</td><td>' + r[1] + '</td>';
+    t.appendChild(tr);
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+/* 管理后台样式（2026-12-04）：沿用主站的深色 + 品牌蓝 */
+:root {
+  --bg: #0b1219; --panel: #111c27; --panel2: #16222f;
+  --line: #1e2c3a; --text: #dfe8f2; --muted: #8fa3b8;
+  --brand: #1d6fd0; --brand2: #2f8bff; --danger: #d9534f;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text); height: 100vh;
+  display: flex; flex-direction: column;
+  font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.logo {
+  width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+  background: linear-gradient(135deg, var(--brand), var(--brand2)); font-weight: 700;
+}
+.tag {
+  font-size: 12px; color: #7fc4ff; border: 1px solid #23486e;
+  padding: 1px 8px; border-radius: 10px;
+}
+.right { display: flex; align-items: center; gap: 12px; }
+.who { color: var(--muted); font-size: 13px; }
+.layout { flex: 1; display: flex; min-height: 0; }
+.side {
+  width: 200px; border-right: 1px solid var(--line); background: var(--panel);
+  padding: 14px 10px; display: flex; flex-direction: column; gap: 6px;
+}
+.nav-item {
+  text-align: left; padding: 10px 12px; border-radius: 8px; border: 0;
+  background: transparent; color: var(--text); cursor: pointer; font-size: 14px;
+}
+.nav-item:hover { background: var(--panel2); }
+.nav-item.active { background: linear-gradient(90deg, #1a4c86, #1b3350); color: #fff; }
+.main { flex: 1; padding: 20px 24px; overflow: auto; }
+.view-head { display: flex; align-items: center; justify-content: space-between; }
+h2 { font-size: 17px; margin: 0 0 14px; }
+.hint { color: var(--muted); font-size: 12.5px; margin: 0 0 14px; max-width: 900px; }
+.tbl { width: 100%; border-collapse: collapse; background: var(--panel);
+       border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.tbl th, .tbl td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line);
+                   font-size: 13.5px; vertical-align: middle; }
+.tbl th { color: var(--muted); font-weight: 600; background: var(--panel2); }
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl .empty { color: var(--muted); text-align: center; padding: 26px; }
+.mono { font-variant-numeric: tabular-nums; }
+.role-admin { color: #ffcf6b; }
+.role-user { color: #7fc4ff; }
+.btn {
+  background: var(--brand); color: #fff; border: 0; border-radius: 8px;
+  padding: 7px 14px; cursor: pointer; font-size: 13px;
+}
+.btn:hover { background: var(--brand2); }
+.btn.ghost { background: #22303f; color: var(--text); }
+.btn.danger { background: #9d3230; }
+.btn.mini { padding: 4px 10px; font-size: 12px; margin-right: 6px; }
+.hidden { display: none !important; }
+.dlg { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: grid; place-items: center; z-index: 50; }
+.dlg-card { width: 420px; background: var(--panel); border: 1px solid var(--line);
+            border-radius: 12px; padding: 18px 20px; }
+.dlg-card h3 { margin: 0 0 14px; font-size: 15px; }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+.field { margin-bottom: 12px; }
+.field label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+.field input, .field select {
+  width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: #0e1720; color: var(--text); font-size: 13.5px;
+}
+.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+         background: #1b2b3a; border: 1px solid var(--line); color: #fff;
+         padding: 10px 18px; border-radius: 10px; z-index: 60; font-size: 13px; }
+.toast.bad { background: #4a1f1f; border-color: #7a2b2b; }

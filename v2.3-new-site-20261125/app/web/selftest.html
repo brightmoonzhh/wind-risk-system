@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>渲染诊断 · 荔湾风场</title>
+<style>
+  body { margin:0; background:#0d141b; color:#e8eef5;
+         font-family:"Microsoft YaHei",system-ui,sans-serif; }
+  #bar { padding:10px 14px; background:#17212c; border-bottom:1px solid #2b3a4a;
+         font-size:13px; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  #bar b { color:#3aa0ff; }
+  #wrap { position:relative; width:100vw; height:calc(100vh - 44px); }
+  canvas { display:block; background:#0d141b; }
+  #err { position:absolute; left:12px; top:12px; padding:8px 12px;
+         background:rgba(227,52,47,.15); border:1px solid #e3342f;
+         border-radius:6px; font-size:12px; color:#ffb3b0; max-width:70%; }
+  .ok { color:#38c172 } .bad { color:#e3342f } .warn { color:#f0a52b }
+</style>
+</head>
+<body>
+
+<div id="bar">
+  <span>渲染诊断（不使用地图、不依赖任何库）</span>
+  <span>格子：<b id="s-cells">–</b></span>
+  <span>画布：<b id="s-canvas">–</b></span>
+  <span>实绘：<b id="s-drawn">–</b></span>
+  <span>值域：<b id="s-range">–</b></span>
+  <span>状态：<b id="s-state">加载中…</b></span>
+</div>
+
+<div id="wrap"><canvas id="cv"></canvas></div>
+<div id="err" style="display:none"></div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+function fail(msg) {
+  const e = $('err');
+  e.style.display = 'block';
+  e.textContent = msg;
+  $('s-state').textContent = '失败';
+  $('s-state').className = 'bad';
+  console.error(msg);
+}
+
+/* 图例颜色（与主程序一致） */
+const LEVELS = [
+  { min: 0,  color: '#2c7bb6' },
+  { min: 8,  color: '#abd9e9' },
+  { min: 13, color: '#ffffbf' },
+  { min: 17, color: '#fdae61' },
+  { min: 24, color: '#d7191c' },
+];
+function colorFor(g) {
+  let c = LEVELS[0].color;
+  for (const lv of LEVELS) if (g >= lv.min) c = lv.color;
+  return c;
+}
+
+async function main() {
+  // 1) 找一条已完成的任务
+  const hist = await (await fetch('/api/history')).json();
+  const items = hist.items || [];
+  if (!items.length) return fail('历史记录为空，没有可显示的结果');
+  const jobId = items[0].job_id;
+  $('s-state').textContent = '任务 ' + jobId;
+
+  // 2) 取元信息与二进制
+  const metaR = await fetch(`/api/results/${jobId}/gridmeta`);
+  if (!metaR.ok) return fail('gridmeta 请求失败 HTTP ' + metaR.status);
+  const meta = await metaR.json();
+
+  const grdR = await fetch(`/api/results/${jobId}/grid`);
+  if (!grdR.ok) return fail('grid 请求失败 HTTP ' + grdR.status);
+  const buf = await grdR.arrayBuffer();
+  const data = new Float32Array(buf);
+
+  const W = meta.width, H = meta.height;
+  $('s-cells').textContent = `${W} × ${H} = ${(W * H).toLocaleString()}`;
+
+  if (data.length !== W * H) {
+    return fail(`数据长度不符：${data.length} vs ${W * H}`);
+  }
+
+  // 3) 统计值域
+  let vmin = Infinity, vmax = -Infinity, nvalid = 0;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (Number.isFinite(v)) {
+      nvalid++;
+      if (v < vmin) vmin = v;
+      if (v > vmax) vmax = v;
+    }
+  }
+  const gf = meta.gust_factor || 1.5;
+  $('s-range').textContent =
+    `${vmin.toFixed(2)} – ${vmax.toFixed(2)} m/s（阵风 ${(vmax * gf).toFixed(1)}）`;
+  if (!nvalid) return fail('数据里没有任何有效值（全是 NaN）');
+
+  // 4) 画到画布：最朴素的正交投影，一格一个矩形
+  const wrap = $('wrap');
+  const cv = $('cv');
+  const dpr = window.devicePixelRatio || 1;
+  const cw = wrap.clientWidth, ch = wrap.clientHeight;
+  cv.width = Math.round(cw * dpr);
+  cv.height = Math.round(ch * dpr);
+  cv.style.width = cw + 'px';
+  cv.style.height = ch + 'px';
+  $('s-canvas').textContent = `${cw} × ${ch} (dpr ${dpr})`;
+
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0d141b';
+  ctx.fillRect(0, 0, cw, ch);
+
+  // 保持长宽比，铺满视图
+  const scale = Math.min(cw / W, ch / H);
+  const drawW = W * scale, drawH = H * scale;
+  const ox = (cw - drawW) / 2, oy = (ch - drawH) / 2;
+
+  console.info('[selftest] 画布', cw, ch, '缩放', scale.toFixed(3),
+               '偏移', ox.toFixed(1), oy.toFixed(1));
+
+  let drawn = 0;
+  // 为了看清格子，每格留 1px 间隙需要 scale > 1；这里 scale 通常 < 1，
+  // 所以直接铺满，并用邻域采样保证每格都有颜色
+  for (let j = 0; j < H; j++) {
+    const y0 = oy + j * scale;
+    const y1 = oy + (j + 1) * scale;
+    const hh = Math.max(1, y1 - y0);
+    for (let i = 0; i < W; i++) {
+      const v = data[j * W + i];
+      if (!Number.isFinite(v)) continue;
+      const x0 = ox + i * scale;
+      const ww = Math.max(1, scale);
+      ctx.fillStyle = colorFor(v * gf);
+      ctx.fillRect(x0, y0, ww + 0.5, hh + 0.5);
+      drawn++;
+    }
+  }
+  $('s-drawn').textContent = drawn.toLocaleString();
+  $('s-state').textContent = drawn ? '成功' : '未画出任何格子';
+  $('s-state').className = drawn ? 'ok' : 'bad';
+
+  // 边框，确认画布区域
+  ctx.strokeStyle = 'rgba(58,160,255,0.6)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(ox, oy, drawW, drawH);
+
+  // 画布尺寸与图像数据的健全性
+  console.info('[selftest] 有效值', nvalid, '实绘', drawn);
+  if (!drawn) fail('循环执行了但没有画出格子（不应发生）');
+}
+
+main().catch((e) => fail('异常：' + e.message + '\n' + e.stack));
+</script>
+</body>
+</html>

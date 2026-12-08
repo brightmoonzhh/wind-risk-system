@@ -1,0 +1,21 @@
+{
+  "engine_cache_version": 1,
+  "key": "d36046a476a380db",
+  "key_payload": {
+    "along": 60.0,
+    "build": "865b6ee00809a248c1130d7d4ea59cfc0cd2d072cb68f2fed766b4b346d11fd0",
+    "cap": 0.0,
+    "cross": 40.0,
+    "dz": 10.0,
+    "res": 60.0,
+    "srid": 4526,
+    "v": 1,
+    "veg": "-",
+    "vertical": 20.0
+  },
+  "platform": "Linux-5.15.0-198-generic-x86_64-with-glibc2.35",
+  "python": "3.12.15",
+  "rows": {},
+  "seconds": {},
+  "written_at": "2026-11-25T15:59:33"
+}

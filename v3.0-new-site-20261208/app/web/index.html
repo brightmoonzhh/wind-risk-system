@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>荔湾区大风风险图 · URock 风场模拟</title>
+
+<!-- 渲染：自带墨卡托投影 + Canvas 逐格绘制（全部在前端完成）。
+     底图（高德）是可选的视觉参考，加载失败也不影响风场显示。
+     脚本带 ?v= 版本号：调试期间改前端后必须让浏览器重新下载。 -->
+<link rel="stylesheet" href="/static/style.css?v=20261205a">
+</head>
+<body class="pre-auth">
+
+<!-- ===================== 登录页（2026-10-29） =====================
+     地球在右半边（只露左半个），左侧标题、右侧白色半透明登录框。
+     登录成功后 login.js 播 3 秒"飞向荔湾"的转场（先缩到整球可见 → 转到中国
+     → 俯冲到荔湾），期间 app.js 并行加载地图 / 风场 / 建筑；转场末尾压一次
+     黑屏，再露出首页。 -->
+<div id="login-screen">
+  <canvas id="login-canvas"></canvas>
+  <div class="login-hud" aria-hidden="true"></div>
+  <div class="login-layout">
+    <div class="login-brand">
+      <div class="brand-kicker">LW · WIND RISK</div>
+      <h1 class="brand-title">大风风险识别系统</h1>
+      <div class="brand-en">WIND HAZARD IDENTIFICATION SYSTEM</div>
+      <div class="brand-rule"><i></i></div>
+      <div class="brand-sub">荔湾区 · 高密度城区风环境模拟与风险识别</div>
+      <div class="brand-meta">
+        <span>URock 半经验模型</span><i></i>
+        <span>15 m 网格</span><i></i>
+        <span>行人高度 1.5 m</span>
+      </div>
+    </div>
+
+    <form id="login-form" class="login-box" autocomplete="off">
+      <div class="lb-head">
+        <span class="lb-title" id="lb-title">系统登录</span>
+        <span class="lb-tag" id="lb-tag">SECURE ACCESS</span>
+      </div>
+      <!-- 2026-12-04：用户登录 / 管理员登录 分开。管理员登录后只进 /admin 管理页 -->
+      <div class="lb-tabs" id="lb-tabs">
+        <button type="button" class="lb-tab active" data-role="user">用户登录</button>
+        <button type="button" class="lb-tab" data-role="admin">管理员登录</button>
+      </div>
+      <label class="lb-field">
+        <span class="lb-label">账号</span>
+        <input id="login-user" name="user" type="text" spellcheck="false"
+               autocomplete="username" placeholder="请输入账号">
+      </label>
+      <label class="lb-field">
+        <span class="lb-label">密码</span>
+        <input id="login-pass" name="password" type="password"
+               autocomplete="current-password" placeholder="请输入密码">
+      </label>
+      <button id="login-btn" class="lb-submit" type="submit">
+        <span>登 录</span>
+        <!-- 登录成功时按钮会缩成绿球，并在球内按笔画顺序画出这个白勾（2026-10-29） -->
+        <svg class="lb-check" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M8.5 16.8 L13.8 22.4 L23.8 10.6" />
+        </svg>
+      </button>
+      <div id="login-msg" class="login-msg"></div>
+    </form>
+  </div>
+</div>
+<div id="login-black"></div>
+
+<header id="navbar">
+  <div class="nav-brand">
+    <span class="nav-logo">荔</span>
+    <span class="nav-title">荔湾区大风风险图</span>
+    <span class="nav-badge">内部测试 · 测试环境</span>
+  </div>
+  <div class="nav-right">
+    <nav class="nav-tabs">
+      <button class="nav-tab active" data-view="current">当前风场</button>
+      <button class="nav-tab" data-view="history">历史记录</button>
+    </nav>
+    <!-- 出图入口（常驻顶栏）：结果统计面板里也有一个，但那个要往下滚才看得到 -->
+    <button id="btn-figure-top" class="secondary nav-figure" title="把当前结果出成风速图 / 风险区域图">出图工作台</button>
+    <!-- 使用说明（2026-11-11）：站内覆盖层，讲计算逻辑、输入参数与结果可信度。
+         和出图工作台一样懒加载（help.js / help.css），不占首屏体积。 -->
+    <button id="btn-help-top" class="secondary nav-help" title="计算逻辑、输入参数与结果可信度说明">使用说明</button>
+    <!-- 修改密码（2026-11-25）：自助改密，需要旧密码；改完其它页面登录失效 -->
+    <button id="btn-pwd-top" class="secondary nav-help" title="修改当前账号的登录密码">修改密码</button>
+  </div>
+</header>
+
+<div id="app">
+
+  <aside id="sidebar" class="view view-current">
+    <section class="panel">
+      <h2>风况输入</h2>
+
+      <div class="field">
+        <label for="speed">风速（<span id="ref-h-label">10</span> m 高度处）</label>
+        <div class="row">
+          <input type="range" id="speed-range" min="0" max="40" step="0.5" value="10">
+          <input type="number" id="speed" min="0" max="80" step="0.5" value="10">
+          <span class="unit">m/s</span>
+        </div>
+        <div class="hint">对应蒲福风级 <b id="beaufort">5</b> 级</div>
+      </div>
+
+      <!-- 风速参考高度（2026-11-12 放开给用户）：引擎里就是幂律廓线的 z_ref，
+           V(z) = V_ref·(z/z_ref)^p。改这个值会改变同一风速下 1.5 m 处的风速。 -->
+      <div class="field">
+        <label for="ref-height">风速参考高度（离地，m）</label>
+        <div class="row">
+          <input type="number" id="ref-height" min="1" max="500" step="1" value="10"
+                 title="风速对应的高度；默认 10 m（气象观测标准高度）">
+          <span class="unit">m</span>
+        </div>
+        <div class="hint">默认 10 m；改高度后同一风速在 1.5 m 处的结果会变</div>
+      </div>
+
+      <!-- 风廓线（2026-11-18 放开）：插件自带 power / urban 两套预设，
+           外加 user（用户自己给高度-风速表；**绝对风速，输入风速不生效**）。 -->
+      <div class="field">
+        <label for="profile-type">风廓线</label>
+        <div class="row profile-row">
+          <select id="profile-type" title="风速随高度变化的函数">
+            <option value="power">幂律廓线（默认）</option>
+            <option value="urban">城市冠层廓线</option>
+            <option value="user">自定义廓线</option>
+          </select>
+          <button type="button" id="btn-profile-custom" class="linkbtn hidden"
+                  title="编辑 / 导入自定义廓线">自定义</button>
+        </div>
+        <div class="hint" id="profile-hint">V(z) = V_ref·(z/z_ref)^p，p 由建筑密度自动计算</div>
+      </div>
+
+      <div class="field">
+        <label>风向（来向，0° = 北，顺时针；箭头 = 吹向）</label>
+        <div class="compass">
+          <div class="compass-dial" id="compass">
+            <span class="dir n">N</span><span class="dir e">E</span>
+            <span class="dir s">S</span><span class="dir w">W</span>
+            <div class="needle" id="needle"></div>
+          </div>
+
+          <div class="compass-input">
+            <!-- 十进制度（默认）：步进 1°，也可直接敲小数 -->
+            <div class="dir-mode" id="dir-dec">
+              <input type="number" id="direction" min="0" max="359.99" step="1" value="180">
+              <span class="unit">°</span>
+            </div>
+            <!-- 度分秒 -->
+            <div class="dir-mode hidden" id="dir-dms">
+              <input type="number" id="dir-dd" min="0" max="359" step="1" value="180">
+              <span class="unit">°</span>
+              <input type="number" id="dir-mm" min="0" max="59" step="1" value="0">
+              <span class="unit">′</span>
+              <input type="number" id="dir-ss" min="0" max="59" step="1" value="0">
+              <span class="unit">″</span>
+            </div>
+            <button type="button" id="dir-mode-toggle" class="linkbtn">切换度分秒</button>
+          </div>
+        </div>
+        <div class="dir-name" id="dir-hint">南风</div>
+      </div>
+
+      <div class="field">
+        <label>计算参数</label>
+
+        <div class="slider-row">
+          <span class="seg-label">水平分辨率</span>
+          <input type="range" id="res-range" min="5" max="20" step="1" value="15">
+          <span class="slider-val" id="res-val">15 m</span>
+        </div>
+        <div class="slider-row">
+          <span class="seg-label">垂直分辨率</span>
+          <input type="range" id="dz-range" min="2" max="10" step="1" value="3">
+          <span class="slider-val" id="dz-val">3 m</span>
+        </div>
+        <div class="slider-row">
+          <span class="seg-label">建筑封顶</span>
+          <input type="range" id="cap-range" min="90" max="150" step="10" value="150">
+          <span class="slider-val" id="cap-val">150 m</span>
+        </div>
+      </div>
+
+      <div class="est" id="est">
+        <div class="est-line">
+          <span class="est-label">预计耗时</span>
+          <span class="est-value" id="est-time">—</span>
+        </div>
+        <div class="est-meta" id="est-meta">按当前参数估算</div>
+      </div>
+
+      <button id="run" class="primary">开始计算</button>
+      <div class="hint small" id="cache-hint"></div>
+    </section>
+
+    <!-- 计算进度：紧贴「开始计算」按钮下方（2026-10-29 用户要求挪到这里） -->
+    <section class="panel">
+      <h2>计算进度</h2>
+      <div id="status" class="status idle">
+        <div class="status-line"><span id="status-text">等待输入</span></div>
+        <div class="progress"><div class="bar" id="progress-bar"></div></div>
+        <div class="hint small" id="status-meta"></div>
+        <!-- 取消：仅在任务排队/运行中显示（两次点击确认，避免误触） -->
+        <button id="cancel" class="secondary danger hidden">取消计算</button>
+      </div>
+      <details id="log-wrap" class="hidden">
+        <summary>计算日志</summary>
+        <pre id="log"></pre>
+      </details>
+    </section>
+
+    <section class="panel">
+      <h2>显示</h2>
+      <label class="toggle">
+        <input type="checkbox" id="show-buildings" checked>
+        <span>3D 城市建筑模型</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="show-wind" checked>
+        <span>风场格子（1.5 m 行人高度）</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="show-trees" checked>
+        <span>历史树木倒伏点位 <span id="tree-count" class="hint-inline"></span></span>
+      </label>
+
+      <div class="field" id="basemap-field">
+        <label>底图</label>
+        <div class="basemap-list" id="basemap-list"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="result-panel">
+      <h2>结果统计</h2>
+      <div id="stats-empty" class="hint">尚无结果</div>
+      <div id="stats" class="hidden">
+        <table class="kv">
+          <tr><td>行人高度最大风速</td><td><b id="s-hws">—</b> m/s</td></tr>
+          <tr><td>最大阵风（×<span id="s-gf">1.5</span>）</td><td><b id="s-gust">—</b> m/s</td></tr>
+          <tr><td>域内平均</td><td><b id="s-mean">—</b> m/s</td></tr>
+          <tr><td>高风险面积占比</td><td><b id="s-high">—</b> %</td></tr>
+          <tr><td>有效格子</td><td><b id="s-cells">—</b></td></tr>
+          <tr><td>投入计算耗时</td><td><b id="s-time">—</b> s</td></tr>
+        </table>
+        <h3>分级面积占比</h3>
+        <div id="level-bars"></div>
+        <!-- 出图：打开出图工作台（风速图 / 风险区域图） -->
+        <button id="btn-figure" class="secondary" style="margin-top:12px;width:100%">出图（风速图 / 风险区域图）</button>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="domain-panel">
+      <h2>计算域</h2>
+      <div id="domain-info" class="hint">加载中…</div>
+      <button id="prepare" class="secondary hidden">准备计算域</button>
+    </section>
+
+  </aside>
+
+  <aside id="history-sidebar" class="view view-history hidden">
+    <section class="panel">
+      <h2>历史记录</h2>
+      <div class="hint small" id="history-count"></div>
+      <div id="history-list" class="history-list">
+        <div class="hint">加载中…</div>
+      </div>
+    </section>
+    <section class="panel">
+      <button id="history-refresh" class="secondary">刷新列表</button>
+      <button id="history-clear" class="secondary danger">清空历史</button>
+      <div class="hint small">
+        最多保留 <b>100</b> 条。历史条目只记录参数与摘要，
+        重现结果时按风向查预计算库、按风速比例缩放，因此几乎不占磁盘。
+      </div>
+    </section>
+  </aside>
+
+  <main id="map-wrap">
+    <div id="map-host"></div>
+
+    <div id="view-note" class="render-note hidden"></div>
+
+    <div id="legend" class="legend hidden">
+      <div class="legend-title">阵风风速（m/s）</div>
+      <div id="legend-items"></div>
+    </div>
+
+    <div id="hover-info" class="hover-info hidden"></div>
+
+    <div id="loading" class="loading hidden">
+      <div class="spinner"></div><span id="loading-text">读取风场数据…</span>
+    </div>
+
+    <div id="scale-note" class="scale-note">
+      每个方格 = 15 m × 15 m
+    </div>
+
+    <div id="render-badge" class="render-badge">
+      <span class="rb-dot" id="rb-dot"></span>
+      <span id="rb-text">初始化…</span>
+    </div>
+  </main>
+
+</div>
+
+<!-- ===================== 修改密码（2026-11-25） ===================== -->
+<div id="pwd-modal" class="pm-back hidden">
+  <div class="pm-box" style="width:min(430px,92vw)" role="dialog" aria-modal="true" aria-labelledby="pwd-title">
+    <div class="pm-head">
+      <span class="pm-title" id="pwd-title">修改登录密码</span>
+      <button type="button" id="pwd-close" class="pm-x" title="关闭">×</button>
+    </div>
+    <div class="pm-body">
+      <div class="pwd-row">
+        <div class="pwd-label">当前账号</div>
+        <div id="pwd-user">—</div>
+      </div>
+      <div class="pwd-row">
+        <label class="pwd-label" for="pwd-old">旧密码</label>
+        <input id="pwd-old" class="pwd-input" type="password" autocomplete="current-password">
+      </div>
+      <div class="pwd-row">
+        <label class="pwd-label" for="pwd-new">新密码（至少 12 位，含大写、小写、数字与符号）</label>
+        <input id="pwd-new" class="pwd-input" type="password" autocomplete="new-password">
+      </div>
+      <div class="pwd-row">
+        <label class="pwd-label" for="pwd-new2">再输一次新密码</label>
+        <input id="pwd-new2" class="pwd-input" type="password" autocomplete="new-password">
+      </div>
+      <div id="pwd-strength"></div>
+      <div id="pwd-err" class="pm-err"></div>
+    </div>
+    <div class="pm-foot">
+      <span class="pm-foot-note">修改后其它页面的登录会失效</span>
+      <button type="button" id="pwd-cancel" class="secondary">取消</button>
+      <button type="button" id="pwd-save" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== 自定义风廓线（2026-11-18） =====================
+     悬挂界面：像 Excel 的高度-风速两列表格，可手填、可从 Excel 粘贴、
+     也可上传 .xlsx / .csv 导入；**只有点「保存」才会启用**（取消则丢弃）。 -->
+<div id="profile-modal" class="pm-back hidden">
+  <div class="pm-box" role="dialog" aria-modal="true" aria-labelledby="pm-title">
+    <div class="pm-head">
+      <span class="pm-title" id="pm-title">自定义风廓线</span>
+      <span class="pm-sub" id="pm-summary"></span>
+      <button type="button" id="pm-close" class="pm-x" title="关闭（不保存）">×</button>
+    </div>
+    <div class="pm-body">
+      <div class="pm-tools">
+        <button type="button" id="pm-add">＋ 加一行</button>
+        <label class="pm-upload" title="支持 .xlsx（第一个工作表）与 .csv；两列：高度 m、风速 m/s">
+          上传 Excel<input type="file" id="pm-file" accept=".xlsx,.csv,text/csv" hidden>
+        </label>
+        <button type="button" id="pm-clear">清空</button>
+        <span class="pm-tip">高度单位 m、风速 m/s；可直接从 Excel 复制两列粘贴进来</span>
+      </div>
+      <div class="pm-grid-wrap">
+        <table class="pm-grid">
+          <thead>
+            <tr><th class="pm-th-idx">#</th><th>高度 (m)</th><th>风速 (m/s)</th><th class="pm-th-del"></th></tr>
+          </thead>
+          <tbody id="pm-rows"></tbody>
+        </table>
+      </div>
+      <div class="pm-err" id="pm-err"></div>
+    </div>
+    <div class="pm-foot">
+      <span class="pm-foot-note" id="pm-note">保存后才会用于下一次计算</span>
+      <button type="button" id="pm-cancel" class="secondary">取消</button>
+      <button type="button" id="pm-save" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/gcj.js?v=20261205a"></script>
+<script src="/static/webgl.js?v=20261205a"></script>
+<script src="/static/renderer.js?v=20261205a"></script>
+<script src="/static/map3d.js?v=20261205a"></script>
+<script src="/static/history.js?v=20261205a"></script>
+<!-- 登录页：世界轮廓数据 + 地球/转场动画（必须在 app.js 之前） -->
+<script src="/static/world.js?v=20261205a"></script>
+<script src="/static/login.js?v=20261205a"></script>
+<script src="/static/app.js?v=20261205a"></script>
+</body>
+</html>

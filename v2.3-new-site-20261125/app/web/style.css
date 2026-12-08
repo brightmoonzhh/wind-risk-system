@@ -1,0 +1,771 @@
+/* 荔湾区大风风险图 · 样式（3D 版） */
+
+:root {
+  --bg: #0f1720;
+  --panel: #17212c;
+  --panel-2: #1e2a37;
+  --line: #2b3a4a;
+  --text: #e8eef5;
+  --muted: #8fa3b8;
+  --accent: #3aa0ff;
+  --accent-2: #1b7fd4;
+  --ok: #38c172;
+  --warn: #f0a52b;
+  --danger: #e3342f;
+  --tree: #ee4b2b;          /* 历史树木倒伏点位（与 map3d 里的 TREE_COLOR 一致） */
+  --radius: 8px;
+  --nav-h: 48px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+               "PingFang SC", "Hiragino Sans GB", sans-serif;
+  background: var(--bg); color: var(--text); overflow: hidden;
+}
+
+/* ============================== 顶部导航 ============================== */
+#navbar {
+  height: var(--nav-h); display: flex; align-items: center;
+  justify-content: space-between; padding: 0 16px;
+  background: #121b24; border-bottom: 1px solid var(--line);
+  position: relative; z-index: 900;
+}
+.nav-brand { display: flex; align-items: center; gap: 9px; }
+.nav-logo {
+  width: 26px; height: 26px; border-radius: 6px;
+  background: linear-gradient(135deg, var(--accent), #6cc0ff);
+  color: #06202f; font-weight: 800; font-size: 14px;
+  display: flex; align-items: center; justify-content: center;
+}
+.nav-title { font-size: 14.5px; font-weight: 600; letter-spacing: .2px; }
+.nav-badge {
+  font-size: 10px; padding: 2px 7px; border-radius: 9px;
+  background: rgba(240, 165, 43, .16); border: 1px solid var(--warn);
+  color: #ffd894;
+}
+.nav-tabs { display: flex; gap: 4px; }
+.nav-tab {
+  padding: 6px 16px; font-size: 13px; cursor: pointer;
+  background: transparent; color: var(--muted);
+  border: 1px solid transparent; border-radius: 6px;
+  transition: all .15s;
+}
+.nav-tab:hover { color: var(--text); background: var(--panel-2); }
+.nav-tab.active {
+  color: var(--accent); background: var(--panel-2);
+  border-color: var(--accent); font-weight: 600;
+}
+
+/* ================================ 布局 ================================ */
+#app {
+  display: flex; height: calc(100vh - var(--nav-h)); overflow: hidden;
+}
+
+#sidebar, #history-sidebar {
+  width: 340px; min-width: 340px;
+  background: var(--panel); border-right: 1px solid var(--line);
+  overflow-y: auto; display: flex; flex-direction: column;
+}
+#history-sidebar { width: 380px; min-width: 380px; }
+
+.panel { padding: 15px 17px; border-bottom: 1px solid var(--line); }
+.panel h2 {
+  margin: 0 0 11px; font-size: 11.5px; text-transform: uppercase;
+  letter-spacing: .08em; color: var(--muted); font-weight: 600;
+}
+.panel h3 {
+  margin: 13px 0 8px; font-size: 11.5px; color: var(--muted);
+  font-weight: 600;
+}
+
+.field { margin-bottom: 15px; }
+.field > label { display: block; font-size: 12.5px; margin-bottom: 7px; }
+.row { display: flex; align-items: center; gap: 8px; }
+.row input[type="range"] { flex: 1; accent-color: var(--accent); }
+
+input[type="number"] {
+  width: 74px; padding: 6px 8px; font-size: 13.5px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+input[type="number"]:focus { outline: none; border-color: var(--accent); }
+.unit { font-size: 12px; color: var(--muted); }
+.hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.hint.small { font-size: 11px; line-height: 1.5; }
+.hint b { color: var(--text); }
+
+/* ------------------------------ 风向罗盘 ------------------------------ */
+/* 【2026-10-28】罗盘缩到 118 px；右侧是"度数卡片"，可切十进制度 / 度分秒 */
+.compass { display: flex; align-items: stretch; gap: 10px; }
+.compass-dial {
+  position: relative; width: 118px; height: 118px; flex: 0 0 118px;
+  border: 1px solid var(--line); border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, #1b2733, #131c25);
+}
+.compass-dial .dir { position: absolute; font-size: 10.5px; color: var(--muted); }
+.compass-dial .n { top: 5px; left: 50%; transform: translateX(-50%); }
+.compass-dial .s { bottom: 5px; left: 50%; transform: translateX(-50%); }
+.compass-dial .e { right: 5px; top: 50%; transform: translateY(-50%); }
+.compass-dial .w { left: 5px; top: 50%; transform: translateY(-50%); }
+/* 指针：**穿过圆心的一条线**（直径），不是"从圆心起一根"
+ * 【2026-10-30】用户指出：原来的射线在"北风"时指着 S，容易被读成"风往北吹"。
+ * 改成整条直径后，线就是"来向→去向"的轴，没有歧义：
+ *   · 线的上端 = 风**来自**的方位（来向，也就是输入度数）
+ *   · 线的下端箭头 = 风**吹向**的方位（去向 = 来向 + 180°）
+ *   · 圆心的小白点 = 观测点
+ */
+.needle {
+  position: absolute; left: 50%; top: 50%;
+  width: 3px; height: 88px;                 /* 直径 88 px，贯穿圆心 */
+  margin-left: -1.5px; margin-top: -44px;
+  background: linear-gradient(to bottom,
+      rgba(150, 205, 255, .55), rgba(150, 205, 255, .85) 45%, var(--accent));
+  border-radius: 2px;
+  transform-origin: 50% 50%;                /* 绕圆心旋转（原来绕底端） */
+  transition: transform .18s ease-out;
+}
+/* 观测点：圆心小白点 */
+.needle::before {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
+  border-radius: 50%; background: #eaf6ff;
+  box-shadow: 0 0 7px rgba(120, 200, 255, .9);
+}
+/* 箭头：只在"吹向"那一端（线的下端） */
+.needle::after {
+  content: ""; position: absolute; left: 50%; bottom: -7px;
+  transform: translateX(-50%);
+  border-left: 5px solid transparent; border-right: 5px solid transparent;
+  border-top: 9px solid #9fd0ff;
+}
+.compass-input {
+  flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 5px;
+  background: transparent; border: none; padding: 0;
+}
+.dir-mode {
+  display: flex; align-items: center; justify-content: center;
+  gap: 1px; min-width: 0; max-width: 100%;
+}
+.dir-mode input[type="number"] {
+  width: 128px; padding: 3px 4px; text-align: center;
+  font-size: 25px; font-weight: 600;
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+.dir-mode input[type="number"]:focus { outline: none; border-color: var(--accent); }
+/* 度分秒：三个窄框，整体宽度必须 ≤ 剩余宽度（面板内容 305 − 罗盘 118 − 间距 10 = 177） */
+#dir-dms { gap: 0; }
+#dir-dms input[type="number"] {
+  width: 48px; font-size: 15px; padding: 3px 0;
+}
+#dir-dms .unit { font-size: 11px; width: 8px; text-align: center; }
+.dir-mode .unit { font-size: 15px; color: var(--muted); }
+.linkbtn {
+  padding: 2px 8px; font-size: 11px; cursor: pointer;
+  background: transparent; color: var(--accent);
+  border: 1px solid var(--line); border-radius: 20px;
+}
+.linkbtn:hover { border-color: var(--accent); }
+.dir-name {
+  margin-top: 8px; text-align: center;
+  font-size: 13.5px; color: var(--text); letter-spacing: .04em;
+}
+
+/* --------------------------- 计算参数（滑杆） --------------------------- */
+.slider-row { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }
+.slider-row:last-of-type { margin-bottom: 0; }
+.seg-label { flex: 0 0 64px; font-size: 12px; color: var(--muted); }
+.slider-row input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
+.slider-val {
+  flex: 0 0 46px; text-align: right; font-size: 12.5px;
+  font-variant-numeric: tabular-nums; color: var(--text);
+}
+
+/* ----------------------------- 预计耗时 ----------------------------- */
+.est {
+  margin: 13px 0 11px; padding: 11px 13px;
+  border: 1px solid var(--line); border-radius: 9px;
+  background: var(--panel-2);
+}
+.est-line { display: flex; align-items: baseline; justify-content: space-between; }
+.est-label { font-size: 12px; color: var(--muted); }
+.est-value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.est-meta { margin-top: 3px; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.est.warn { border-color: #b45309; }
+.est.warn .est-value { color: #f59e0b; }
+.est.block { border-color: #b91c1c; }
+.est.block .est-value { color: #ef4444; }
+
+/* ------------------------------- 按钮 ------------------------------- */
+button.primary, button.secondary {
+  width: 100%; padding: 10px; font-size: 13.5px; cursor: pointer;
+  border-radius: var(--radius); border: 1px solid transparent;
+  font-weight: 600; transition: background .15s;
+}
+button.primary { background: var(--accent-2); color: #fff; }
+button.primary:hover:not(:disabled) { background: var(--accent); }
+button.primary:disabled { opacity: .5; cursor: not-allowed; }
+button.secondary {
+  background: transparent; color: var(--text); border-color: var(--line);
+  margin-top: 8px; font-weight: 500;
+}
+button.secondary:hover { border-color: var(--accent); color: var(--accent); }
+button.secondary.danger:hover { border-color: var(--danger); color: var(--danger); }
+
+/* ------------------------------ 开关 ------------------------------ */
+.toggle {
+  display: flex; align-items: center; gap: 9px;
+  font-size: 13px; margin-bottom: 10px; cursor: pointer;
+  user-select: none;
+}
+.toggle input { accent-color: var(--accent); width: 15px; height: 15px; }
+
+.basemap-list { display: flex; flex-wrap: wrap; gap: 5px; }
+.basemap-list button {
+  padding: 5px 11px; font-size: 12px; cursor: pointer;
+  background: var(--panel-2); color: var(--muted);
+  border: 1px solid var(--line); border-radius: 5px;
+}
+.basemap-list button:hover { color: var(--text); }
+.basemap-list button.active {
+  color: var(--accent); border-color: var(--accent); background: #14212e;
+}
+
+/* ------------------------------- 状态 ------------------------------- */
+.status { font-size: 12.5px; }
+.status-line { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+.status-line::before {
+  content: ""; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--muted); flex: 0 0 8px;
+}
+.status.running .status-line::before { background: var(--accent); animation: pulse 1.2s infinite; }
+.status.done .status-line::before { background: var(--ok); }
+.status.failed .status-line::before { background: var(--danger); }
+.status.cancelled .status-line::before { background: var(--warn, #d8a24a); }
+@keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .25 } }
+.progress { height: 5px; background: var(--panel-2); border-radius: 3px; overflow: hidden; }
+.progress .bar { height: 100%; width: 0%; background: var(--accent); transition: width .3s ease-out; }
+.status.done .progress .bar { background: var(--ok); }
+.status.failed .progress .bar { background: var(--danger); }
+.status.cancelled .progress .bar { background: var(--warn, #d8a24a); }
+/* 取消按钮：只在任务排队/运行中出现（见 app.js 的 setStatus） */
+#cancel {
+  width: 100%; margin-top: 8px; padding: 4px 0; font-size: 11.5px;
+}
+#cancel.confirming {
+  border-color: var(--danger); color: var(--danger); font-weight: 600;
+}
+#cancel:disabled { opacity: .55; cursor: not-allowed; }
+
+details { margin-top: 10px; }
+summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+pre#log {
+  max-height: 170px; overflow: auto; margin: 8px 0 0; padding: 8px;
+  font-size: 10.5px; line-height: 1.45; background: #0b1219;
+  border: 1px solid var(--line); border-radius: 6px; color: #9fb3c8;
+  white-space: pre-wrap; word-break: break-all;
+}
+
+/* ------------------------------ 结果统计 ------------------------------ */
+table.kv { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+table.kv td { padding: 5px 0; border-bottom: 1px solid var(--line); }
+table.kv td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+table.kv tr:last-child td { border-bottom: none; }
+
+#level-bars { margin-top: 4px; }
+.level-bar { margin-bottom: 5px; font-size: 11.5px; }
+.level-bar .lbl { display: flex; justify-content: space-between; margin-bottom: 3px; color: var(--muted); }
+.level-bar .track { height: 7px; background: var(--panel-2); border-radius: 3px; overflow: hidden; }
+.level-bar .fill { height: 100%; border-radius: 3px; }
+
+.hidden { display: none !important; }
+
+/* ------------------------------ 历史记录 ------------------------------ */
+.history-list { max-height: calc(100vh - 300px); overflow-y: auto; margin: 6px -4px 0; }
+.history-item {
+  padding: 9px 10px; margin-bottom: 6px; border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--line);
+  cursor: pointer; transition: border-color .15s;
+}
+.history-item:hover { border-color: var(--accent); }
+.history-item.active { border-color: var(--accent); background: #14212e; }
+.hi-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  margin-bottom: 5px;
+}
+.hi-wind { font-size: 13px; font-weight: 600; }
+.hi-time { font-size: 10.5px; color: var(--muted); }
+.hi-body {
+  display: flex; gap: 12px; font-size: 11px; color: var(--muted);
+  flex-wrap: wrap;
+}
+.hi-body b { color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* ------------------------------- 3D 视图 ------------------------------- */
+#map-wrap { flex: 1; position: relative; overflow: hidden; background: #0b1219; }
+/* 无底图模式：底色改白。
+ * 原来深色底和风场最低档的深蓝太接近，分不清"没有数据"和"低风速"；
+ * 白底上一眼就能看出哪里没有数据。 */
+#map-wrap.no-basemap { background: #ffffff; }
+#map-host { position: absolute; inset: 0; }
+#amap-container { position: absolute; inset: 0; }
+
+.legend {
+  /* 放到左下：原来在右下会被"视角"面板压住上面两行（实测截图确认）。 */
+  position: absolute; left: 14px; bottom: 54px; z-index: 600;
+  background: rgba(15, 23, 32, .93); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 10px 12px; font-size: 11.5px;
+  backdrop-filter: blur(4px); min-width: 136px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .35);
+}
+.legend-title { color: var(--muted); margin-bottom: 7px; font-size: 11px; }
+.legend-row { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
+.legend-swatch {
+  width: 15px; height: 11px; border-radius: 2px; flex: 0 0 15px;
+  border: 1px solid rgba(255,255,255,.18);
+}
+
+.hover-info {
+  position: absolute; z-index: 700; pointer-events: none;
+  background: rgba(15, 23, 32, .96); border: 1px solid var(--accent);
+  border-radius: 6px; padding: 7px 10px; font-size: 12px;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0,0,0,.45);
+}
+
+.render-note {
+  position: absolute; left: 14px; top: 14px; z-index: 600;
+  background: rgba(240, 165, 43, .15); border: 1px solid var(--warn);
+  color: #ffd894; border-radius: 6px; padding: 7px 11px; font-size: 11.5px;
+  max-width: 460px; line-height: 1.5;
+}
+
+.scale-note {
+  position: absolute; left: 14px; bottom: 20px; z-index: 600;
+  background: rgba(15, 23, 32, .85); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 10px; font-size: 11px; color: var(--muted);
+}
+
+/* 渲染诊断徽标 */
+.render-badge {
+  position: absolute; right: 14px; top: 14px; z-index: 600;
+  display: flex; align-items: center; gap: 7px;
+  background: rgba(15, 23, 32, .92); border: 1px solid var(--line);
+  border-radius: 14px; padding: 4px 11px; font-size: 11px; color: var(--muted);
+}
+.rb-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted);
+  flex: 0 0 7px;
+}
+.render-badge.ok .rb-dot { background: var(--ok); }
+.render-badge.warn .rb-dot { background: var(--warn); }
+.render-badge.bad .rb-dot { background: var(--danger); }
+
+/* --------------------------- 视角（3D 球形）控制器 ---------------------------
+ * 一个真正画出来的球：球体 + 经纬网 + 北向标记，拨动它就像转一个球。
+ * 画布尺寸固定 108 CSS px，内部按 devicePixelRatio 放大以保证清晰。
+ */
+.view-orbit {
+  position: absolute; right: 16px; bottom: 20px; z-index: 650;
+  width: 126px; padding: 8px 8px 6px;
+  background: rgba(15, 23, 32, .9); border: 1px solid var(--line);
+  border-radius: 12px; user-select: none;
+  backdrop-filter: blur(4px);
+}
+.vo-label {
+  font-size: 10px; color: var(--muted); text-align: center;
+  margin-bottom: 4px; letter-spacing: .08em;
+}
+.vo-ball {
+  display: block; width: 108px; height: 108px; margin: 0 auto;
+  cursor: grab; touch-action: none; border-radius: 50%;
+}
+.vo-ball:active { cursor: grabbing; }
+.vo-readout {
+  font-size: 10px; color: var(--muted); text-align: center; margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.vo-reset {
+  display: block; width: 100%; margin-top: 5px; padding: 3px 0;
+  font-size: 10.5px; cursor: pointer; color: var(--muted);
+  background: transparent; border: 1px solid var(--line); border-radius: 5px;
+}
+.vo-reset:hover { color: var(--accent); border-color: var(--accent); }
+
+/* ⚠️ 用 #loading 作用域：这个类名很通用，之前登录按钮提交时也用 `.loading`
+ * 做忙碌态，结果按钮被这条规则变成 position:absolute，整张卡片"翻过来"
+ * （2026-10-29 实测踩过）。按钮那侧已改名 is-busy，这里再收紧一层。 */
+#loading {
+  position: absolute; inset: 0; z-index: 800;
+  display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 12px;
+  background: rgba(11, 18, 25, .78); font-size: 13px; color: var(--muted);
+}
+.spinner {
+  width: 26px; height: 26px; border-radius: 50%;
+  border: 2.5px solid var(--line); border-top-color: var(--accent);
+  animation: spin .8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg) } }
+
+.disclaimer {
+  margin: 12px 17px 20px; padding-top: 11px; border-top: 1px solid var(--line);
+  font-size: 11px; line-height: 1.55; color: var(--muted);
+}
+.disclaimer code {
+  background: var(--panel-2); padding: 1px 4px; border-radius: 3px;
+  font-size: 10.5px; color: #9fd0ff;
+}
+.disclaimer hr { border: none; border-top: 1px dashed var(--line); margin: 9px 0; }
+.disclaimer-badge {
+  display: inline-block; margin-bottom: 7px; padding: 2px 8px;
+  background: rgba(240, 165, 43, .16); border: 1px solid var(--warn);
+  color: #ffd894; border-radius: 10px; font-size: 10px; font-weight: 600;
+}
+
+/* 高德地图控件的深色适配 */
+.amap-logo, .amap-copyright { opacity: .55; }
+
+/* ------------------------------- 窄屏 ------------------------------- */
+@media (max-width: 860px) {
+  #app { flex-direction: column; }
+  #sidebar, #history-sidebar { width: 100%; min-width: 0; height: 50vh; }
+  #map-wrap { height: 50vh; }
+}
+
+/* ---- 历史树木倒伏点位（2026-10-28） ---- */
+.hint-inline { color: var(--muted); font-size: 11.5px; }
+.tree-tag {
+  display: inline-block; padding: 0 5px; border-radius: 4px;
+  background: var(--tree); color: #fff; font-size: 11px; font-weight: 600;
+}
+#hover-info .tree-addr { margin-top: 3px; color: var(--text); }
+#hover-info .tree-sub { margin-top: 2px; color: var(--muted); font-size: 11.5px; }
+
+/* =========================================================================
+ * 登录页（2026-10-29）
+ * 黑色基调 + 地球动效；标题走科技感字距/渐变，登录框是白色半透明磨砂。
+ * 结构见 index.html 的 #login-screen（画布 / 品牌 / 表单 / 黑屏层）。
+ * ========================================================================= */
+:root {
+  --font-tech: "Bahnschrift", "DIN Alternate", "Rajdhani", "HarmonyOS Sans SC",
+               "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --login-bg: #05070c;
+}
+
+/* 未判定登录态之前：首页先藏起来，避免登录页一闪而过时露出半截首页 */
+body.pre-auth #app, body.pre-auth #navbar { visibility: hidden; }
+body.login-open { overflow: hidden; }
+html, body { background: var(--login-bg); }
+
+#login-screen {
+  position: fixed; inset: 0; z-index: 9000; display: none;
+  overflow: hidden; user-select: none;
+  background:
+    radial-gradient(120% 92% at 76% 48%, #0b1e33 0%, #070e18 42%, #04060a 78%),
+    var(--login-bg);
+}
+body.login-open #login-screen { display: block; }
+#login-screen.gone { display: none !important; }
+
+#login-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* 装饰：扫描线 + 四角括号，纯 CSS，不挡点击 */
+.login-hud {
+  position: absolute; inset: 0; pointer-events: none; opacity: .5;
+  background-image: repeating-linear-gradient(
+    to bottom, rgba(120, 200, 255, .045) 0 1px, transparent 1px 3px);
+  mix-blend-mode: screen;
+}
+.login-hud::before, .login-hud::after {
+  content: ""; position: absolute; width: 34px; height: 34px;
+  border: 1px solid rgba(90, 200, 255, .35);
+}
+.login-hud::before { left: 26px; top: 24px; border-right: 0; border-bottom: 0; }
+.login-hud::after { right: 26px; bottom: 24px; border-left: 0; border-top: 0; }
+
+.login-layout {
+  position: relative; z-index: 2; height: 100%;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 5vw; padding: 0 12vw 0 6.4vw;   /* 右侧留 12vw：登录框整体左移，填补中间的空 */
+}
+
+/* ------------------------------- 品牌区 ------------------------------- */
+.login-brand { max-width: 46vw; transform: translateZ(0); }
+.brand-kicker {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px; letter-spacing: .52em; color: #59c9ff;
+  text-transform: uppercase; margin-bottom: 18px;
+  text-shadow: 0 0 18px rgba(70, 190, 255, .55);
+}
+.brand-title {
+  margin: 0; font-family: var(--font-tech); font-weight: 700;
+  font-size: clamp(34px, 4.3vw, 62px); line-height: 1.12; letter-spacing: .14em;
+  background: linear-gradient(96deg, #f2fbff 0%, #c9ecff 30%, #5fbcff 66%, #2c7dff 100%);
+  -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent; color: transparent;
+  filter: drop-shadow(0 0 26px rgba(58, 150, 255, .34));
+}
+.brand-en {
+  margin-top: 14px; font-family: var(--font-tech);
+  font-size: clamp(9px, .82vw, 12px); letter-spacing: .34em;
+  color: rgba(150, 205, 245, .62); text-transform: uppercase;
+}
+.brand-rule { margin: 24px 0 18px; height: 1px; width: min(240px, 40%); position: relative;
+  background: linear-gradient(90deg, rgba(90, 200, 255, .8), rgba(90, 200, 255, 0)); }
+.brand-rule i { position: absolute; left: 0; top: -2.5px; width: 6px; height: 6px;
+  border-radius: 50%; background: #7fe0ff; box-shadow: 0 0 14px 3px rgba(80, 200, 255, .55); }
+.brand-sub { font-size: clamp(12px, 1vw, 14.5px); color: rgba(186, 216, 240, .66); letter-spacing: .06em; }
+.brand-meta {
+  margin-top: 26px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px; color: rgba(140, 190, 225, .5); letter-spacing: .1em;
+}
+.brand-meta i { width: 3px; height: 3px; border-radius: 50%; background: rgba(90, 200, 255, .45); }
+
+/* ------------------------------ 登录框 ------------------------------
+ * 2026-10-29：用户要求"半透明、能隐约看到下面的地球"。所以把白色底从 .88/.72
+ * 降到 .46/.30，同时加大 blur 保持可读性；文字相应加深，输入框仍留一层白底。 */
+.login-box {
+  width: min(390px, 32vw); min-width: 320px;
+  padding: 28px 28px 22px; border-radius: 18px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .74), rgba(255, 255, 255, .56));
+  border: 1px solid rgba(255, 255, 255, .62);
+  box-shadow: 0 26px 70px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 255, 255, .7);
+  backdrop-filter: blur(26px) saturate(1.35); -webkit-backdrop-filter: blur(26px) saturate(1.35);
+  color: #06121f;
+}
+.lb-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 20px; }
+.lb-title { font-family: var(--font-tech); font-size: 19px; font-weight: 700; letter-spacing: .16em; color: #0a1d2f; }
+.lb-tag {
+  font-family: ui-monospace, Consolas, monospace; font-size: 9.5px;
+  letter-spacing: .22em; color: rgba(12, 40, 66, .62);
+}
+.lb-field { display: block; margin-bottom: 14px; }
+.lb-label {
+  display: block; margin-bottom: 6px; font-size: 11.5px;
+  letter-spacing: .16em; color: rgba(8, 26, 46, .82);
+}
+.lb-field input {
+  width: 100%; height: 42px; padding: 0 13px; border-radius: 10px;
+  border: 1px solid rgba(10, 34, 58, .18);
+  background: rgba(255, 255, 255, .72); color: #08192a;
+  font-size: 14px; letter-spacing: .04em; outline: none;
+  transition: border-color .18s, box-shadow .18s, background .18s;
+}
+.lb-field input::placeholder { color: rgba(10, 34, 58, .34); }
+.lb-field input:focus {
+  border-color: #2f8cff; background: #fff;
+  box-shadow: 0 0 0 3px rgba(47, 140, 255, .2);
+}
+.lb-submit {
+  width: 100%; height: 44px; margin-top: 6px; border: 0; border-radius: 10px;
+  cursor: pointer; font-family: var(--font-tech); font-size: 15px;
+  letter-spacing: .3em; text-indent: .3em; color: #fff;
+  background: linear-gradient(96deg, #1668e3, #12a6ff 62%, #26d0ff);
+  box-shadow: 0 10px 26px rgba(22, 120, 235, .38);
+  transition: transform .16s, box-shadow .18s, filter .18s;
+}
+.lb-submit:hover { transform: translateY(-1px); box-shadow: 0 14px 32px rgba(22, 130, 245, .5); }
+.lb-submit:active { transform: translateY(0) scale(.995); }
+.lb-submit:disabled { filter: grayscale(.25) brightness(.92); cursor: default; }
+.lb-submit.is-busy span { opacity: .55; }
+
+/* ---------------- 登录成功：按钮缩成绿球 + 白勾按笔画画出 ---------------- */
+.lb-submit { position: relative; }
+.lb-check {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  opacity: 0; pointer-events: none;
+}
+.lb-check path {
+  fill: none; stroke: #fff; stroke-width: 3.2;
+  stroke-linecap: round; stroke-linejoin: round;
+  stroke-dasharray: 25; stroke-dashoffset: 25;
+}
+
+/* ① 蓝色长条 → 绿色圆球（纯色扁平，2026-10-29 用户要求：不要立体感） */
+.login-box.morphing .lb-submit {
+  /* display:block 必须加：按钮默认 inline-block，margin:auto 不会水平居中，
+     球会停在卡片左边（2026-10-29 实测） */
+  display: block;
+  width: 46px; height: 46px; min-width: 46px; padding: 0;
+  margin: 6px auto 0; border-radius: 50%;
+  background: #22c55e;      /* 扁平单一绿色：无高光、无明暗、无投影、无光晕 */
+  box-shadow: none;
+  transition: width .40s cubic-bezier(.32, .06, .25, 1),
+              height .40s cubic-bezier(.32, .06, .25, 1),
+              border-radius .52s cubic-bezier(.35, .05, .25, 1),
+              background-color .45s ease, margin .52s ease;
+}
+.login-box.morphing .lb-submit span {
+  opacity: 0; transition: opacity .28s ease;
+}
+
+/* ② 白勾：按笔画顺序画出（dashoffset 从整条长度收回到 0） */
+.login-box.checked .lb-check { opacity: 1; transition: opacity .12s ease; }
+.login-box.checked .lb-check path { animation: lb-check .52s cubic-bezier(.5, 0, .3, 1) forwards; }
+@keyframes lb-check { from { stroke-dashoffset: 25; } to { stroke-dashoffset: 0; } }
+
+.login-msg { min-height: 18px; margin-top: 10px; font-size: 12.5px; letter-spacing: .05em; }
+.login-msg.bad { color: #b3261e; }
+.login-msg.ok { color: #0b7a45; }
+
+/* 错误时抖一下（配合 login.js 的 .shake） */
+@keyframes lb-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-7px); }
+  40% { transform: translateX(6px); }
+  60% { transform: translateX(-4px); }
+  80% { transform: translateX(3px); }
+}
+.login-box.shake { animation: lb-shake .42s cubic-bezier(.36, .07, .19, .97); }
+
+/* 登录成功：文案与表单**缓慢**淡出（2026-10-29 用户要求：不要一下就没了）。
+ * 品牌比登录框略慢一点，看起来是"逐渐让位给地球"，而不是硬切。 */
+#login-screen.leaving .login-brand {
+  opacity: 0; transform: translateY(-14px) scale(.985);
+  transition: opacity 1.5s cubic-bezier(.32, .02, .28, 1),
+              transform 1.5s cubic-bezier(.32, .02, .28, 1);
+  pointer-events: none;
+}
+
+#login-screen.leaving .login-box {
+  opacity: 0; transform: translateY(-10px) scale(.99);
+  transition: opacity 1.15s cubic-bezier(.32, .02, .28, 1),
+              transform 1.15s cubic-bezier(.32, .02, .28, 1);
+  pointer-events: none;
+}
+
+/* 黑屏转场层（压在登录页之上、首页之下） */
+#login-black {
+  position: fixed; inset: 0; z-index: 9500; background: #000;
+  opacity: 0; pointer-events: none;
+}
+
+/* 窄屏：标题在上、登录框在下，地球仍从右侧露出 */
+@media (max-width: 900px) {
+  .login-layout {
+    flex-direction: column; justify-content: center; align-items: flex-start;
+    gap: 26px; padding: 6vh 8vw;
+  }
+  .login-brand { max-width: 100%; }
+  .brand-title { font-size: clamp(26px, 7vw, 40px); letter-spacing: .1em; }
+  .login-box { width: 100%; min-width: 0; max-width: 420px; }
+  .brand-meta { margin-top: 16px; }
+}
+
+/* 顶栏动作按钮（2026-11-03 出图 / 2026-11-11 使用说明）：结果统计面板里的
+ * 出图按钮要滚动才能看到，所以顶栏常驻一个。
+ * ⚠️ button.secondary 是 width:100%，且特异性 (0,1,1) 高于 .nav-figure (0,1,0)，
+ *    所以这里用 #navbar 提权，否则顶栏被按钮撑满。 */
+#navbar .nav-figure, #navbar .nav-help {
+  width: auto; flex: 0 0 auto; margin: 0 0 0 10px;
+  height: 30px; padding: 0 14px;
+  font-size: 12.5px; letter-spacing: .06em;
+  background: rgba(38, 160, 255, .12); border-color: rgba(38, 160, 255, .55);
+  color: var(--accent);
+}
+#navbar .nav-figure:hover, #navbar .nav-help:hover { background: rgba(38, 160, 255, .22); }
+.nav-brand, .nav-tabs { flex: 0 0 auto; }
+
+/* 2026-11-06：当前风场 / 历史记录 挪到最右侧，与「出图工作台」并排 */
+.nav-right {
+  display: flex; align-items: center; gap: 12px;
+  flex: 0 0 auto; margin-left: auto;
+}
+#navbar .nav-figure, #navbar .nav-help { margin-left: 2px; }
+/* ===================== 风廓线选择（2026-11-18） ===================== */
+.profile-row { gap: 8px; }
+#profile-type {
+  flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 6px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px;
+  cursor: pointer;
+}
+#profile-type:focus { outline: none; border-color: var(--accent); }
+#btn-profile-custom { flex: 0 0 auto; }
+
+/* ================= 自定义风廓线弹窗（Excel 风格，悬挂界面） ================= */
+.pm-back {
+  position: fixed; inset: 0; z-index: 9700; display: flex;
+  align-items: center; justify-content: center;
+  background: rgba(4, 10, 16, .64);
+}
+.pm-back.hidden { display: none; }
+.pm-box {
+  width: min(680px, 92vw); max-height: 86vh;
+  display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, .55); overflow: hidden;
+}
+.pm-head {
+  position: relative; display: flex; align-items: baseline; gap: 10px;
+  padding: 12px 14px; border-bottom: 1px solid var(--line); background: #121b24;
+}
+.pm-title { font-size: 14px; font-weight: 600; }
+.pm-sub { font-size: 11.5px; color: var(--muted); }
+.pm-x {
+  position: absolute; right: 10px; top: 8px; width: 26px; height: 26px;
+  border-radius: 6px; background: transparent; color: var(--muted);
+  border: 1px solid transparent; font-size: 18px; line-height: 1; cursor: pointer;
+}
+.pm-x:hover { color: var(--text); border-color: var(--line); }
+.pm-body {
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  overflow: hidden; min-height: 0;
+}
+.pm-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pm-tools button, .pm-upload {
+  height: 28px; padding: 0 10px; font-size: 12px; cursor: pointer;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px;
+  display: inline-flex; align-items: center; white-space: nowrap;
+}
+.pm-tools button:hover, .pm-upload:hover { border-color: var(--accent); color: var(--accent); }
+.pm-tip { font-size: 11px; color: var(--muted); }
+.pm-grid-wrap {
+  flex: 1 1 auto; min-height: 180px; max-height: 52vh; overflow: auto;
+  border: 1px solid var(--line); border-radius: 8px;
+}
+.pm-grid { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.pm-grid th {
+  position: sticky; top: 0; z-index: 1; background: #16212c; color: var(--muted);
+  font-weight: 600; text-align: left; padding: 7px 10px;
+  border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+.pm-grid td { padding: 0; border-bottom: 1px solid #1c2836; }
+.pm-grid td.pm-idx { color: var(--muted); font-size: 11px; padding: 0 10px; width: 36px; }
+.pm-grid input {
+  width: 100%; height: 30px; padding: 0 10px; border: 0; background: transparent;
+  color: var(--text); font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.pm-grid input:focus { outline: 1px solid var(--accent); background: rgba(58, 160, 255, .08); }
+.pm-th-del, .pm-grid td.pm-del { width: 34px; }
+.pm-grid td.pm-del { text-align: center; }
+.pm-grid td.pm-del button {
+  width: 22px; height: 22px; border-radius: 5px; cursor: pointer;
+  background: transparent; color: var(--muted); border: 1px solid transparent;
+}
+.pm-grid td.pm-del button:hover { color: var(--danger); border-color: var(--danger); }
+.pm-err { min-height: 16px; font-size: 12px; color: var(--danger); }
+.pm-foot {
+  display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+  border-top: 1px solid var(--line); background: #121b24;
+}
+.pm-foot-note { margin-right: auto; font-size: 11px; color: var(--muted); }
+.pm-foot button.primary, .pm-foot button.secondary {
+  width: auto; margin: 0; height: 30px; padding: 0 16px;
+  font-size: 12.5px; border-radius: 6px; cursor: pointer;
+}
+.pm-foot button.primary { background: var(--accent-2); color: #fff; border: 1px solid var(--accent-2); font-weight: 600; }
+.pm-foot button.primary:hover { background: var(--accent); }
+.pm-foot button.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
+.pm-foot button.secondary:hover { border-color: var(--accent); color: var(--accent); }
+
+.pm-err.pm-ok { color: #58c98a; }

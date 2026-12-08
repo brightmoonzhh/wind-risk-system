@@ -1,0 +1,13 @@
+# LIWAN 风风险图 · Python 依赖（纯 pip 部分）
+# 说明：osgeo(gdal) / pyproj / pyogrio 建议随 QGIS+GDAL 一起装（见 README 第 1 节），
+#      这里也列出来，便于纯 pip 环境安装。
+
+numpy>=1.26,<3
+numba>=0.60
+pyproj>=3.6
+pyogrio>=0.7
+psutil>=5.9
+
+# 引擎通过 JPype 在进程内起 H2GIS（需要系统 JDK 17）
+JPype1>=1.4
+JayDeBeApi>=1.2
