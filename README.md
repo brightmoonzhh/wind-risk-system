@@ -63,9 +63,35 @@ install.sh / check_env.sh / smoke_test.sh   部署与自检脚本
 
 ## 许可与致谢
 
-- 本仓库自有代码版权归作者所有；
-- 依赖的 UMEP URock / H2GIS 等第三方组件遵循其原始许可，使用前请阅读对应许可条款；
-- 如果这个项目对你有帮助，欢迎提 issue 交流。
+### 本仓库代码
+
+本仓库**自有代码**（`app/`、`deploy/`、`install.sh` 等部署脚本、`engine/tests/` 下的调用与校验脚本、
+`tools/`、文档）采用 **MIT License**，见 [LICENSE](LICENSE)。
+
+也就是说：任何人都可以自由使用、修改、再发布、商用，只需保留版权声明与许可声明。
+
+### 第三方组件（不包含在本仓库）
+
+本项目的风场计算依赖 **URock** —— UMEP（Urban Multi-scale Environmental Predictor）的
+城市风场模型插件：
+
+| 项 | 说明 |
+|---|---|
+| 作者 | Jérémy Bernard、Fredrik Lindberg、Sandro Oswald |
+| 论文 | *URock 2023a: an open-source GIS-based wind model for complex urban settings*，GMD 16, 5703–5727, 2023，<https://doi.org/10.5194/gmd-16-5703-2023> |
+| 源码 | <https://github.com/UMEP-dev/UMEP-processing>（UMEP 项目） |
+| 数据与论文复现包 | <https://doi.org/10.5281/zenodo.7681245> |
+| 许可 | **GNU GPL-3.0**（UMEP 与 UMEP for Processing 均使用 GPL-3） |
+
+**URock 是开源可改的**，但因为是 GPL-3（强著佐权）：
+
+- ✅ 可以自由使用、修改、分发，包括商用；
+- ⚠️ 如果你**分发修改后的 URock / UMEP**，必须同样以 GPL-3 发布并附源码与许可声明；
+- ⚠️ 本仓库的 MIT 只覆盖**我自己的代码**；你把 URock 与本仓库代码组合再分发时，
+  整体要遵守 GPL-3。
+
+本仓库**没有**包含 `engine/src/URock` 与 H2GIS 的 jar：一是合规，二是体积。
+`engine/tests/*` 是调用它们的胶水代码，运行前需要自行安装 UMEP/URock。
 
 ## 安全
 
