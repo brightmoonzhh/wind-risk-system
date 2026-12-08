@@ -1,17 +1,19 @@
-"""登录令牌：HMAC 签名的不透明字符串（只用标准库）。
+"""Login token: an HMAC-signed opaque string (standard library only).
 
-设计取舍（单用户内部系统，2026-10-29 改为**内存令牌**）
------------------------------------------------------
-* **不做会话表**：一个进程、一个账号，签名令牌就够。签名密钥落盘在
-  ``work/.session_key``（首次自动生成，0600），重启不会换密钥。
-* **令牌不落 cookie、不写 storage**：前端（`app/web/login.js` 的 `LWAuth`）
-  只把它放在内存里，每个 `/api` 请求带 `Authorization: Bearer <token>`。
-  这样**刷新页面 / 关掉页面都得重新登录**（用户 2026-10-29 明确要求）。
-  cookie 方案做不到这点 —— cookie 天生跨刷新、还可能活满 Max-Age。
-* **令牌里不含密码**：`user|过期时间戳|HMAC`。服务端还会比对用户名与当前
-  配置的账号，换账号即让旧令牌失效。
-* **失败限流**：同一 IP 5 分钟内错 8 次就锁 60 秒，防止公网被字典爆破。
-  这是这个站暴露在 :2000 上唯一的现实风险，必须挡一下。
+Design trade-offs (single-user internal system; switched to **in-memory tokens** on 2026-10-29)
+----------------------------------------------------------------------------------------------
+* **No session table**: one process, one account, a signed token is enough. The signing key is
+  persisted in ``work/.session_key`` (auto-generated on first use, 0600), so restarts keep the key.
+* **The token is not put in a cookie and not written to storage**: the frontend (`LWAuth` in
+  `app/web/login.js`) keeps it in memory only and sends `Authorization: Bearer <token>` on every
+  `/api` request. That way **refreshing the page / closing the page forces a new login**
+  (explicitly requested by the user on 2026-10-29). A cookie scheme cannot do this — cookies
+  inherently survive refreshes and may live out the whole Max-Age.
+* **The token contains no password**: `user|expiry timestamp|HMAC`. The server also compares the
+  username against the currently configured account, so changing accounts invalidates old tokens.
+* **Failure rate limiting**: same IP failing 8 times within 5 minutes is locked for 60 seconds,
+  to stop dictionary attacks from the public internet. This is the only realistic risk of exposing
+  this site on :2000, so it must be blocked.
 """
 
 from __future__ import annotations
@@ -25,20 +27,20 @@ import threading
 import time
 from pathlib import Path
 
-COOKIE_NAME = "lw_sess"      # 仅用于**清除**历史版本发过的 cookie
+COOKIE_NAME = "lw_sess"      # only used to **clear** the cookie issued by historical versions
 
-# 限流参数
-FAIL_WINDOW_S = 300.0        # 统计窗口
-FAIL_MAX = 8                 # 窗口内允许的失败次数
-LOCK_S = 60.0                # 触发后锁多久
+# Rate-limit parameters
+FAIL_WINDOW_S = 300.0        # counting window
+FAIL_MAX = 8                 # failures allowed inside the window
+LOCK_S = 60.0                # lock duration once tripped
 
 _lock = threading.RLock()
 _failures: dict[str, list[float]] = {}
 
 
-# --------------------------------------------------------------------------- 密钥
+# --------------------------------------------------------------------------- secret
 def load_secret(work_dir: Path, env_value: str | None = None) -> bytes:
-    """拿签名密钥：环境变量优先，否则读写 work/.session_key（不存在就生成）。"""
+    """Get the signing key: env var first, otherwise read/write work/.session_key (create if missing)."""
     if env_value:
         return env_value.encode("utf-8")
     p = Path(work_dir) / ".session_key"
@@ -55,21 +57,22 @@ def load_secret(work_dir: Path, env_value: str | None = None) -> bytes:
             pass
         return s.encode("utf-8")
     except Exception:                                         # noqa: BLE001
-        # 极端情况下（只读盘）退化成进程内随机：重启要重新登录，但不至于起不来
+        # In the extreme case (read-only disk) fall back to an in-process random key:
+        # a restart forces a new login, but at least the service starts
         return secrets.token_hex(32).encode("utf-8")
 
 
-# --------------------------------------------------------------------------- 令牌
+# --------------------------------------------------------------------------- token
 def _sign(secret: bytes, msg: str) -> str:
     return hmac.new(secret, msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def issue(secret: bytes, user: str, ttl_s: int, now: float | None = None,
           pv: int = 0) -> str:
-    """生成 `user|exp|pv|sig`。
+    """Build `user|exp|pv|sig`.
 
-    `pv` 是账号的口令版本号（users.json 里的 `pv`）：改密时 +1，
-    旧令牌里的 pv 与新值不一致 ⇒ 立即失效（无需服务端会话表）。
+    `pv` is the account's password version (the `pv` field in users.json): +1 on password change;
+    an old token whose pv differs from the new value ⇒ invalid immediately (no server-side session table).
     """
     exp = int((now if now is not None else time.time()) + ttl_s)
     body = f"{user}|{exp}|{int(pv)}"
@@ -78,9 +81,9 @@ def issue(secret: bytes, user: str, ttl_s: int, now: float | None = None,
 
 def verify(secret: bytes, token: str,
            now: float | None = None) -> tuple[str, int] | None:
-    """校验令牌，返回 `(用户名, pv)`；无效/过期返回 None。
+    """Validate a token, returning `(username, pv)`; None if invalid/expired.
 
-    兼容 2026-11-25 之前的 3 段令牌（`user|exp|sig`，视为 pv=0）。
+    Also compatible with the 3-part tokens used before 2026-11-25 (`user|exp|sig`, treated as pv=0).
     """
     if not token:
         return None
@@ -111,9 +114,9 @@ def clear_cookie_header() -> str:
     return f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
 
 
-# --------------------------------------------------------------------------- 限流
+# --------------------------------------------------------------------------- rate limiting
 def retry_after(ip: str) -> int:
-    """还要等几秒才能再试（0 = 可以试）。"""
+    """How many more seconds to wait before retrying (0 = may try)."""
     now = time.time()
     with _lock:
         hist = [t for t in _failures.get(ip, []) if now - t < FAIL_WINDOW_S]
@@ -141,25 +144,26 @@ def clear_failures(ip: str) -> None:
 
 def credentials_matched(secret_user: str, secret_pw: str,
                         user: str, pw: str) -> bool:
-    """常量时间比较；两个字段都走一遍，避免按耗时猜哪一半错了。"""
+    """Constant-time comparison; both fields are compared, so timing cannot reveal which half was wrong."""
     a = hmac.compare_digest(str(secret_user).encode(), str(user).encode())
     b = hmac.compare_digest(str(secret_pw).encode(), str(pw).encode())
     return a and b
 
 
 # ===========================================================================
-# 多账号与密码哈希（2026-11-25）
+# Multiple accounts and password hashing (2026-11-25)
 # ===========================================================================
-# 背景：上线要求"公网可访问 + 强密码账号才能用"。原实现只有 .env 里一个
-# 明文账号，且代码里带默认口令。现在改成：
-#   * 账号存 work/users.json（0600），密码只存 scrypt 哈希，不存明文；
-#   * users.json 一旦非空，**.env 里的单账号立即失效**（避免弱口令后门）；
-#   * 令牌里仍只放用户名，每次请求都回查账号是否仍存在/未停用 ⇒ 删号即踢人。
+# Background: going live requires "publicly reachable + strong-password accounts only". The old
+# implementation had a single plaintext account in .env and a default password in the code. Now:
+#   * accounts live in work/users.json (0600), passwords stored only as scrypt hashes, never plaintext;
+#   * once users.json is non-empty, **the single .env account is void immediately** (no weak-password backdoor);
+#   * tokens still carry only the username; every request re-checks that the account still exists/is not
+#     disabled ⇒ deleting an account boots the user out.
 # ===========================================================================
 
 USERS_FILE_VERSION = 1
 
-# scrypt 参数：14 位内存 log2 ⇒ 16 MiB，单次约 40~80 ms（登录可接受）
+# scrypt parameters: 14-bit memory log2 ⇒ 16 MiB, ~40~80 ms per call (acceptable for login)
 SCRYPT_N = 2 ** 14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -176,7 +180,7 @@ _WEAK_PASSWORDS = {
 
 def hash_password(pw: str, *, n: int = SCRYPT_N, r: int = SCRYPT_R,
                   p: int = SCRYPT_P) -> str:
-    """返回 `scrypt$n$r$p$<salt_hex>$<dk_hex>`（每次随机 salt）。"""
+    """Return `scrypt$n$r$p$<salt_hex>$<dk_hex>` (random salt each time)."""
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(str(pw).encode("utf-8"), salt=salt, n=n, r=r, p=p,
                         dklen=SCRYPT_DKLEN)
@@ -184,7 +188,7 @@ def hash_password(pw: str, *, n: int = SCRYPT_N, r: int = SCRYPT_R,
 
 
 def verify_password(stored: str, pw: str) -> bool:
-    """校验 `hash_password()` 产出的字符串；任何异常都按失败处理。"""
+    """Verify a string produced by `hash_password()`; any exception counts as failure."""
     try:
         algo, n_s, r_s, p_s, salt_hex, dk_hex = str(stored).split("$")
         if algo != "scrypt":
@@ -200,7 +204,7 @@ def verify_password(stored: str, pw: str) -> bool:
 
 
 def password_problems(pw: str, user: str = "") -> list[str]:
-    """强密码策略：返回不满足的项（空列表 = 通过）。"""
+    """Strong password policy: return the unmet items (empty list = pass)."""
     pw = str(pw or "")
     probs: list[str] = []
     if len(pw) < PASSWORD_MIN_LEN:
@@ -220,7 +224,7 @@ def password_problems(pw: str, user: str = "") -> list[str]:
     return probs
 
 
-# --------------------------------------------------------------- 账号文件
+# --------------------------------------------------------------- account file
 _users_cache: dict = {"key": None, "data": None}
 
 
@@ -233,9 +237,9 @@ def _users_key(path: Path) -> tuple:
 
 
 def load_users(path: Path) -> dict:
-    """读 work/users.json（按 mtime 缓存）。
+    """Read work/users.json (cached by mtime).
 
-    返回 `{"version":1, "users": {名字: {...}}}`；文件不存在/损坏时返回空表。
+    Returns `{"version":1, "users": {name: {...}}}`; returns an empty table if the file is missing/corrupt.
     """
     key = _users_key(path)
     if _users_cache["key"] == key and _users_cache["data"] is not None:
@@ -253,7 +257,7 @@ def load_users(path: Path) -> dict:
 
 
 def save_users(path: Path, data: dict) -> None:
-    """原子写 + 0600（仅账号管理脚本使用）。"""
+    """Atomic write + 0600 (used only by the account management script)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
@@ -270,7 +274,7 @@ def save_users(path: Path, data: dict) -> None:
 
 def _legacy_ok(users: dict, user: str, pw: str,
                legacy_user: str, legacy_pw: str) -> bool:
-    """users.json 为空时的兼容通道：只认 .env 里那一个账号。"""
+    """Compatibility channel while users.json is empty: only that one account in .env is accepted."""
     if users:
         return False
     return credentials_matched(legacy_user, legacy_pw, user, pw)
@@ -278,7 +282,7 @@ def _legacy_ok(users: dict, user: str, pw: str,
 
 def authenticate(path: Path, user: str, pw: str,
                  legacy_user: str, legacy_pw: str) -> str | None:
-    """登录校验：成功返回**规范化的用户名**（users.json 里的键），失败 None。"""
+    """Login check: returns the **normalized username** (the key in users.json) on success, else None."""
     data = load_users(path)
     users = data.get("users") or {}
     if users:
@@ -292,7 +296,7 @@ def authenticate(path: Path, user: str, pw: str,
 
 
 def user_active(path: Path, user: str, pv: int, legacy_user: str) -> bool:
-    """令牌里的用户名/口令版本当前是否仍有效（删号、停用、改密即失效）。"""
+    """Whether the username/password version in the token is still valid (delete, disable or password change voids it)."""
     if not user:
         return False
     data = load_users(path)
@@ -310,9 +314,9 @@ _write_lock = threading.Lock()
 
 def change_password(path: Path, user: str, old_pw: str,
                     new_pw: str) -> tuple[bool, str, int]:
-    """自助改密：校验旧密码 + 强度策略，更新哈希并把 `pv` 加一。
+    """Self-service password change: verify the old password + strength policy, update the hash and bump `pv` by one.
 
-    返回 `(是否成功, 提示, 新 pv)`。成功后**同一账号的其它令牌全部失效**。
+    Returns `(succeeded, hint, new pv)`. On success **all other tokens of the same account become invalid**.
     """
     with _write_lock:
         data = load_users(path)
@@ -336,18 +340,20 @@ def change_password(path: Path, user: str, old_pw: str,
         return True, "密码已修改", pv
 
 
-# --------------------------------------------------------------- 角色与账号管理
-# 【2026-12-04】新增管理员体系：
-#   · users.json 每条记录增加 role（"user" | "admin"，缺省按 user 处理）；
-#   · 管理员登录后只进 /admin 管理页（前端路由，服务端用 _require_admin 把关）；
-#   · 账号的增/删/改名/改密全部走下面的函数，统一做校验与 pv 递增。
+# --------------------------------------------------------------- roles and account management
+# 【2026-12-04】New admin system:
+#   · every users.json record gains role ("user" | "admin", absent ⇒ treated as user);
+#   · an admin, once logged in, only reaches the /admin page (frontend routing; the server
+#     enforces it with _require_admin);
+#   · create/delete/rename/change-password all go through the functions below, with unified
+#     validation and pv increment.
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 _ROLES = ("user", "admin")
 
 
 def role_of(path: Path, user: str) -> str:
-    """账号角色；账号不存在返回空串。"""
+    """Account role; empty string if the account does not exist."""
     rec = (load_users(path).get("users") or {}).get(user)
     if not isinstance(rec, dict) or rec.get("disabled"):
         return ""
@@ -355,7 +361,7 @@ def role_of(path: Path, user: str) -> str:
 
 
 def list_users(path: Path) -> list[dict]:
-    """账号列表（给管理员页面用），不含任何哈希。"""
+    """Account list (for the admin page), containing no hashes."""
     out: list[dict] = []
     for u, rec in (load_users(path).get("users") or {}).items():
         if not isinstance(rec, dict):
@@ -383,7 +389,7 @@ def _check_new_user(users: dict, user: str) -> str:
 
 def create_user(path: Path, user: str, pw: str,
                 role: str = "user") -> tuple[bool, str]:
-    """新建账号。密码必须满足强密码策略。"""
+    """Create an account. The password must satisfy the strong password policy."""
     role = str(role or "user")
     if role not in _ROLES:
         return False, "角色只能是 user 或 admin"
@@ -408,7 +414,7 @@ def create_user(path: Path, user: str, pw: str,
 
 
 def delete_user(path: Path, user: str) -> tuple[bool, str]:
-    """删除账号。保护：不能删掉最后一个管理员。"""
+    """Delete an account. Guard: the last admin cannot be deleted."""
     with _write_lock:
         data = load_users(path)
         users = data.get("users") or {}
@@ -427,7 +433,7 @@ def delete_user(path: Path, user: str) -> tuple[bool, str]:
 
 def update_user(path: Path, user: str, new_user: str | None = None,
                 pw: str | None = None) -> tuple[bool, str]:
-    """改名 / 改密（可同时）。改名会搬移记录；改密把 pv 加一，旧令牌立即失效。"""
+    """Rename / change password (both at once possible). Rename moves the record; a password change bumps pv, voiding old tokens at once."""
     with _write_lock:
         data = load_users(path)
         users = data.get("users") or {}

@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""V6 最终实验：**平坦索引 + 按 k 平面并行** ⇒ 既逐位等价、又有加速？
+"""V6 final experiment: **flat indexing + per-k-plane parallelism** ⇒ bitwise equivalent and faster?
 
-依据（本轮实测得到的两个事实）
-------------------------------
-1. **V3 平坦索引**（`lamNf[f ± stride]` 代替 `lamN[i±1,j,k]`）：**1.68×**，
-   且 **`max|Δλ| = 0`（逐位相同）**。瓶颈是**整数索引计算**，不是带宽。
-2. 之前"按 k 平面并行"只有 **1.00×** —— 那是因为**索引计算与访存串行**，
-   加线程无收益。**平坦化后这一点改变**。
+Evidence (two facts measured this round)
+----------------------------------------
+1. **V3 flat indexing** (`lamNf[f ± stride]` instead of `lamN[i±1,j,k]`): **1.68×**,
+   and **`max|Δλ| = 0` (bitwise identical)**. The bottleneck is **integer index computation**, not bandwidth.
+2. The earlier "per-k-plane parallelism" gave only **1.00×** — that was because **index computation and memory access ran serially**,
+   so adding threads brought nothing. **Flattening changes this**.
 
-本版设计
---------
-* `k` 平面：**外层串行、必须按 k 升序**（k 是最内层递推）；
-* 平面内 `prange`：覆盖该平面的全部活跃 (i,j) —— 每面 ~127,236 个单元，足够深；
-* 副本：**并行**（必须传 `reshape(-1)` 一维视图）。
+Design of this version
+----------------------
+* `k` plane: **outer loop serial, must be in ascending k** (k is the innermost recursion);
+* `prange` inside the plane: covers all active (i,j) of that plane — ~127,236 cells per plane, deep enough;
+* Copies: **parallel** (must pass a 1-D `reshape(-1)` view).
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ f_cell = (cells[:, 0].astype(np.int64) * ny + cells[:, 1]) * nz + cells[:, 2]
 c9 = coef.reshape(-1, 9)
 sf = src.reshape(-1)
 
-# ── 按 k 平面分组（ij 为 **平坦下标 f**，按 k 分组、组内保持原序）──
+# ── Group by k plane (ij is the **flat index f**; grouped by k, original order kept within a group) ──
 cnt = np.zeros(nz, dtype=np.int64)
 for t in range(nc):
     cnt[cells[t, 2]] += 1
@@ -104,7 +104,7 @@ def v3(f_cell, lamNf, lamN1f, srcf, c9, om, A, B, NS_, NZ_):
 
 @jit(nopython=True, parallel=True, cache=False)
 def v6(fk, kstart, lamNf, lamN1f, srcf, c9, om, A, B, NS_, NZ_, nz_):
-    """**平坦 + 按 k 平面并行**：外层 k 串行、平面内 prange。"""
+    """**Flat + per-k-plane parallel**: outer k serial, prange inside the plane."""
     for k in range(nz_):
         for t in prange(kstart[k], kstart[k + 1]):
             f = fk[t]
@@ -127,7 +127,7 @@ def main() -> int:
     a = ap.parse_args()
     R = a.iters
 
-    # V0 串行基线
+    # V0 serial baseline
     a0 = np.zeros((nx, ny, nz)); a1 = np.zeros((nx, ny, nz))
     a0f, a1f = a0.reshape(-1), a1.reshape(-1)
     copy_flat(a0f, a1f)
@@ -138,7 +138,7 @@ def main() -> int:
         v0(cells, a0, a1, src, coef, om, A, B)
     t_v0 = (time.perf_counter() - t0) / R
 
-    # V3 平坦串行
+    # V3 flat, serial
     b0 = np.zeros((nx, ny, nz)); b1 = np.zeros((nx, ny, nz))
     b0f, b1f = b0.reshape(-1), b1.reshape(-1)
     copy_flat(b0f, b1f)
@@ -149,7 +149,7 @@ def main() -> int:
         v3(f_cell, b0f, b1f, sf, c9, om, A, B, NS, NZ)
     t_v3 = (time.perf_counter() - t0) / R
 
-    # V6 平坦 + 按 k 平面并行
+    # V6 flat + per-k-plane parallel
     d0 = np.zeros((nx, ny, nz)); d1 = np.zeros((nx, ny, nz))
     d0f, d1f = d0.reshape(-1), d1.reshape(-1)
     copy_flat(d0f, d1f)

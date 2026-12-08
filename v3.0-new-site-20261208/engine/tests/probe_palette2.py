@@ -1,25 +1,25 @@
 # -*- coding: utf-8 -*-
-"""【S1b】求解器 719.8 s 的**成本拆解**（只测时间 + 逐位比对，不改生产）
+"""【S1b】**Cost breakdown** of the solver's 719.8 s (time measurement + bitwise comparison only, production untouched)
 
-S1（probe_palette.py）已证伪"系数体量支配"：c9 流量 2.45 GB → 0.068 GB
-（削 95%），墙钟只 741 → 642 ms（**1.15×**）。⇒ 剩下 642 ms 到底花在哪，必须拆开。
+S1 (probe_palette.py) already disproved "coefficient size dominates": c9 traffic 2.45 GB → 0.068 GB
+(-95%), wall clock only 741 → 642 ms (**1.15×**). ⇒ where the remaining 642 ms goes must be split open.
 
-本探针在**同一份真实 15 m 数据**上跑 4 个核（都 20 轮，同一初值）：
+This probe runs 4 kernels on **the same real 15 m data** (all 20 iterations, same initial state):
 
-  K1 `_k_pal`     copy + eps融合 + 除法        = S1 的调色板核（应 ≈642 ms）
-  K2 `_k_nocopy`  **免拷贝** + eps融合 + 除法   ⇒ 省掉每轮 0.61 GB 的整数组复制
-                 原理：扫描按平坦下标升序，**前向邻居（f+NS/f+NZ/f+1）本轮还没被写**
-                 ⇒ 直接读 lamN1f 拿到旧值，与读 lamNf 逐位相同；旧值另用寄存器
-                 `old` 保存（eps 与 (1-om)*old 都用它）。
-                 ⚠️ 这是 A-2（2026-09-29 三维核"去拷贝"）的重新检验：
-                    那次失败在三维索引核上；平坦核今天必须自己验一遍。
-  K3 `_k_nodiv`   copy + eps融合 + **乘倒数**    ⇒ 量"每格一次 divsd"的代价
-                 ⚠️ 数值不等价（仅计时用），打印 max|Δλ| 作为佐证
-  K4 `_k_noeps`   copy + 除法 + **不累加 eps**   ⇒ 量 eps 归约的代价
+  K1 `_k_pal`     copy + fused eps + division   = the palette kernel of S1 (should be ≈642 ms)
+  K2 `_k_nocopy`  **copy-free** + fused eps + division   ⇒ saves the 0.61 GB whole-array copy per iteration
+                  rationale: the sweep goes in ascending flat index, so **forward neighbors (f+NS/f+NZ/f+1) are not written yet this iteration**
+                 ⇒ reading lamN1f directly yields the old value, bitwise identical to reading lamNf; the old value is also kept in the register
+                 `old` (used by both eps and (1-om)*old).
+                 ⚠️ This is a re-check of A-2 (2026-09-29 "drop the copy" on the 3-D kernel):
+                     that attempt failed on the 3-D index kernel; the flat kernel has to be verified again today.
+  K3 `_k_nodiv`   copy + fused eps + **multiply by reciprocal**    ⇒ measures the cost of one divsd per cell
+                 ⚠️ numerically not equivalent (timing only); max|Δλ| is printed as supporting evidence
+  K4 `_k_noeps`   copy + division + **no eps accumulation**   ⇒ measures the cost of the eps reduction
 
-判据（本步只看数据，不做决定）：
-  · K2 vs K1 的 max|Δλ| = 0 ？→ 免拷贝是否逐位安全
-  · 三项代价各占多少 ms → 决定还有没有值得做的 W7 变体
+Criteria (this step only reads data, makes no decision):
+  · K2 vs K1 max|Δλ| = 0 ? → is copy-free bitwise safe
+  · how many ms each of the three costs takes → are any W7 variants still worth doing
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ _HI = (1.0,) * 9
 _ONE = np.uint16(1)
 
 
-# ---- K1：S1 的调色板核（copy + eps 融合 + 除法）---------------------------
+# ---- K1: the palette kernel of S1 (copy + fused eps + division)---------------------------
 @jit(nopython=True)
 def _k_pal(f_cells, lamNf, lamN1f, srcf, code,
            p0, p1, p2, p3, p4, p5, p6, p7, p8, pd,
@@ -74,7 +74,7 @@ def _k_pal(f_cells, lamNf, lamN1f, srcf, code,
     return eps_history, iters
 
 
-# ---- K2：免拷贝（前向邻居直接读 lamN1f，旧值放寄存器）--------------------
+# ---- K2: copy-free (forward neighbors read lamN1f directly, old value in a register)--------------------
 @jit(nopython=True)
 def _k_nocopy(lamN1f, f_cells, srcf, code,
               p0, p1, p2, p3, p4, p5, p6, p7, p8, pd,
@@ -111,7 +111,7 @@ def _k_nocopy(lamN1f, f_cells, srcf, code,
     return eps_history, iters
 
 
-# ---- K3：除法 → 乘倒数（数值不等价，仅量代价）-----------------------------
+# ---- K3: division → multiply by reciprocal (not numerically equivalent, cost measurement only)-----------------------------
 @jit(nopython=True)
 def _k_nodiv(f_cells, lamNf, lamN1f, srcf, code,
              p0, p1, p2, p3, p4, p5, p6, p7, p8, rp,
@@ -148,7 +148,7 @@ def _k_nodiv(f_cells, lamNf, lamN1f, srcf, code,
     return eps_history, iters
 
 
-# ---- K4：copy + 除法，但不累加 eps（量 eps 归约代价）----------------------
+# ---- K4: copy + division, but no eps accumulation (measures the eps reduction cost)----------------------
 @jit(nopython=True)
 def _k_noeps(f_cells, lamNf, lamN1f, srcf, code,
              p0, p1, p2, p3, p4, p5, p6, p7, p8, pd,
@@ -219,7 +219,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     p0, p1, p2, p3, p4, p5, p6, p7, p8, pd = (
         np.ascontiguousarray(pal[:, i]) for i in range(10))
     rp = np.zeros(512, dtype=np.float64)
-    rp[uniq] = 1.0 / pal[uniq, 9]                   # 仅 K3 计时用
+    rp[uniq] = 1.0 / pal[uniq, 9]                   # for K3 timing only
     f32 = np.ascontiguousarray(f_cells.astype(np.int32))
     print("[S1b] K=%d  f_cells int32=%.0f MB  code uint16=%.0f MB"
           % (K, f32.nbytes / 1048576, code.nbytes / 1048576))
@@ -236,7 +236,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     ms1 = _ms(_k_pal, (f32, bN, bB, srcf, code, p0, p1, p2, p3, p4, p5, p6, p7, p8, pd) + tail, rounds)
     res1 = bB.copy()
 
-    # K2（免拷贝：只需要一个缓冲）
+    # K2 (copy-free: only one buffer needed)
     bC = init.copy()
     _k_nocopy(bC, f32, srcf, code, p0, p1, p2, p3, p4, p5, p6, p7, p8, pd, *tail, max(1, warm), thr)
     bC[:] = init
@@ -289,7 +289,7 @@ def _diffstat(a, b):
 
 
 def _selftest():
-    """小网格自检：K1 与 K2 必须逐位相同（前提：f_cells 按平坦下标升序）。"""
+    """Small-grid self-test: K1 and K2 must be bitwise identical (precondition: f_cells ascending by flat index)."""
     rng = np.random.default_rng(20261022)
     nx, ny, nz = 12, 10, 6
     n3 = nx * ny * nz

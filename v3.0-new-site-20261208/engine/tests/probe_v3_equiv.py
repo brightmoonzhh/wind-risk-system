@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""V3 等价性验证：平坦 λ + (N,9) 打包 ⇒ 是否**逐位相同**？
+"""V3 equivalence check: flat λ + (N,9) packing ⇒ **bit-for-bit identical**?
 
-V3 只改"数据从哪读"，**不改任何一次浮点运算的顺序与次数** ⇒ 应逐位相同。
-本脚本跑 N 轮，逐位比较 V0 与 V3 的 λ。
+V3 changes only "where the data is read from", **not the order or count of any float op** ⇒ it must be
+bit-for-bit identical. This script runs N rounds and compares the λ of V0 and V3 bit by bit.
 """
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ coef = np.load(SYS / "coefficients.npy")
 src = np.load(SYS / "srcDiv.npy")
 N = nx * ny * nz
 nc = len(cells)
-NS = ny * nz                       # i 方向的 stride
-NZ = nz                            # j 方向的 stride
-# 平坦下标（int64 防溢出）
+NS = ny * nz                       # stride along i
+NZ = nz                            # stride along j
+# flat index (int64 to avoid overflow)
 f_cell = (cells[:, 0].astype(np.int64) * ny + cells[:, 1]) * nz + cells[:, 2]
 c9 = coef.reshape(-1, 9)
 print(f"网格 {N:,}；活跃 {nc:,}；i-stride={NS}  j-stride={NZ}")
@@ -76,9 +76,9 @@ def copy_flat(dst, sr):
 
 @jit(nopython=True, parallel=True, cache=False)
 def v5_par(f_cell, lamNf, lamN1f, srcf, c9, om, A, B, NS_, NZ_):
-    """V3 **并行版**：三色块调度（把 f_cell 按 f%(3*NZ) 分 3 组，逐组 prange）。
+    """V3 **parallel version**: three-color-block schedule (split f_cell into 3 groups by f%(3*NZ), prange each group).
 
-    ⚠️ 这是探索版：只用于看"平坦化后并行是否终于有收益"。
+    ⚠️ Exploratory version: only used to see "whether parallelism finally pays off after flattening".
     """
     n3 = 3 * NZ_
     for c in range(n3):

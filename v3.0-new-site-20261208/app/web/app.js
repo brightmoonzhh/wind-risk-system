@@ -1,29 +1,29 @@
 /* =========================================================================
- * 荔湾区大风风险图 · 主逻辑
+ * Liwan District Gale Risk Map · main logic
  *
- * 渲染架构
- * --------
- *   · 地图底图：高德 JS API（GCJ-02），**可选**——加载失败也能正常工作
- *   · 风场格子 + 建筑：自带墨卡托投影 + Canvas 2D 绘制，**不依赖底图**
- *   · 坐标系对齐：用高德底图时应用后端给出的逐行/逐列 GCJ 偏移表；
- *     无底图时直接用 WGS84（实测荔湾 GCJ 偏移约 622 m，不修正会错开半街区）
+ * Render architecture
+ * -------------------
+ *   · Basemap: AMap JS API (GCJ-02), **optional** — the app works even if it fails to load
+ *   · Wind grid + buildings: own Mercator projection + Canvas 2D drawing, **no basemap dependency**
+ *   · Coordinate alignment: with the AMap basemap, apply the backend's per-row/per-column GCJ offset table;
+ *     without a basemap use WGS84 directly (measured Liwan GCJ offset ≈ 622 m; uncorrected it is off by half a block)
  *
- * 为什么用高德而不是 OSM
- * ----------------------
- * 国内网络访问 OSM 瓦片不稳定；而且建筑矢量本身来自高德（原生 GCJ-02），
- * 用高德底图两者天然对齐，不需要把建筑再转一次坐标。
+ * Why AMap instead of OSM
+ * -----------------------
+ * OSM tiles are unreliable to reach from mainland China networks; and the building vectors already come from AMap (native GCJ-02),
+ * so an AMap basemap aligns naturally and the buildings need no second coordinate conversion.
  * ========================================================================= */
 
 'use strict';
 
-/* 徽标刷新节流：渲染回调可能每帧触发，没必要每次写 DOM */
+/* Badge refresh throttle: the render callback may fire every frame, no need to write the DOM each time */
 let lastBadgeAt = 0;
 
-/* 切换底图后的第一次结果加载**不要**重新适配视野：
- * 用户已经调好的观察位置要沿用（无缝切换有无底图）。 */
+/* **Do not** re-fit the view on the first result load after switching the basemap:
+ * the viewing position the user has already adjusted must be kept (seamless switch with/without basemap). */
 let keepViewOnce = false;
 
-/* ------------------------------------------------------------------ 常量 */
+/* -------------------------------------------------------------- Constants */
 const BEAUFORT = [
   [0.3, 0, '无风'], [1.6, 1, '软风'], [3.4, 2, '轻风'], [5.5, 3, '微风'],
   [8.0, 4, '和风'], [10.8, 5, '清风'], [13.9, 6, '强风'], [17.2, 7, '疾风'],
@@ -37,22 +37,22 @@ const DIR_NAMES = [
   [270, '西风'], [292.5, '西北偏西风'], [315, '西北风'], [337.5, '西北偏北风'],
 ];
 
-/* ------------------------------------------------------------------ 状态 */
+/* ------------------------------------------------------------------ State */
 const S = {
   health: null,
   domain: null,
-  jobId: null,          // 当前**正在显示结果**的任务
-  activeJobId: null,    // 当前**排队/运行中**的任务（与上面区分：它还没有结果）
+  jobId: null,          // job whose result is **currently displayed**
+  activeJobId: null,    // job **queued/running** right now (distinct from the above: it has no result yet)
   job: null,
   pollTimer: null,
   basemaps: [],
   basemapIndex: 0,
   mapReady: false,
   legend: [],
-  directionDeg: 180,       // 风向（十进制度），度分秒模式与指针都从这里派生
-  // 计算参数（2026-10-28）：分辨率 / 垂直分辨率 / 封顶高度
+  directionDeg: 180,       // wind direction (decimal degrees); DMS mode and the needle both derive from it
+  // calculation params (2026-10-28): horizontal resolution / vertical resolution / height cap
   params: { res: 15, dz: 3, cap: 150 },
-  // 风廓线（2026-11-18）：power（默认）/ urban / user；points 只对 user 有意义
+  // wind profile (2026-11-18): power (default) / urban / user; points only matter for user
   profile: { type: 'power', points: null },
   estimate: null,
   estTimer: null,
@@ -60,10 +60,10 @@ const S = {
 
 const $ = (id) => document.getElementById(id);
 
-/* ---------------------------------------------------- 风速参考高度（2026-11-12）
- * 引擎侧对应 z_ref：幂律廓线 V(z) = V_ref·(z/z_ref)^p。参考高度一变，
- * 同一个"风速"对应的 1.5 m 处风速随之改变（例如 10 m/s @50 m 明显低于 @10 m）。
- * 允许 1–500 m，取整；服务端还会再校验一次（0.5–500）。
+/* ------------------------------------------- Reference wind height (2026-11-12)
+ * Engine side calls it z_ref: power-law profile V(z) = V_ref·(z/z_ref)^p. Once the reference height changes,
+ * the 1.5 m wind speed behind the same "wind speed" changes too (e.g. 10 m/s @50 m is clearly lower than @10 m).
+ * Allowed 1–500 m, rounded; the server validates it once more (0.5–500).
  */
 function readRefHeight() {
   const el = $('ref-height');
@@ -72,7 +72,7 @@ function readRefHeight() {
   return Math.round(Math.min(500, Math.max(1, v)));
 }
 
-/** 把输入框夹回 1–500、同步"风速（N m 高度处）"标题，返回当前值 */
+/** Clamp the input back to 1–500, sync the "wind speed (at N m)" title, return the current value */
 function syncRefHeight() {
   const v = readRefHeight();
   const el = $('ref-height');
@@ -82,7 +82,7 @@ function syncRefHeight() {
   return v;
 }
 
-/** 历史/上次结果恢复用：先写值再同步 */
+/** For restoring history / the last result: write the value first, then sync */
 function setRefHeight(v) {
   const el = $('ref-height');
   if (!el) return;
@@ -91,7 +91,7 @@ function setRefHeight(v) {
   syncRefHeight();
 }
 
-/** 状态文案后缀：参考高度不是默认 10 m 时补一句，免得看到风速却不知道对应多高 */
+/** Status text suffix: add a note when the reference height is not the default 10 m, so a wind speed is never shown without its height */
 function hSuffix(h) {
   const v = parseFloat(h);
   if (!isFinite(v) || Math.abs(v - 10) < 1e-6) return '';
@@ -99,9 +99,9 @@ function hSuffix(h) {
 }
 
 /* =========================================================================
- * 风廓线（2026-11-18）
- *   power：幂律（默认）  urban：城市冠层指数  user：用户自定义表
- *   user 的廓线是**绝对风速**，URock 会忽略输入风速 ⇒ 提示里必须写清楚。
+ * Wind profile (2026-11-18)
+ *   power: power law (default)  urban: urban canopy exponent  user: user-defined table
+ *   A user profile is **absolute wind speed**, URock ignores the input wind speed ⇒ the hint must say so.
  * ========================================================================= */
 const PROFILE_HINT = {
   power: 'V(z) = V_ref·(z/z_ref)^p，p 由建筑密度自动计算',
@@ -131,8 +131,8 @@ function syncProfileUI() {
   }
 }
 
-/* --------------------------------------------------------- 悬挂表格弹窗 */
-let pmRows = [];          // 编辑中的行 [{z, v}]
+/* ------------------------------------------------------ Floating table dialog */
+let pmRows = [];          // rows being edited [{z, v}]
 
 function pmErr(msg, ok) {
   const el = $('pm-err');
@@ -164,7 +164,7 @@ function pmRender() {
     for (const [inp, ci] of [[inZ, 0], [inV, 1]]) {
       inp.addEventListener('paste', (ev) => pmPaste(ev, i, ci));
       inp.addEventListener('keydown', (ev) => {
-        // ↓/↑ 在列内移动，Enter 换到下一行同列
+        // ↓/↑ move within the column, Enter goes to the next row in the same column
         if (ev.key === 'Enter' || ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
           ev.preventDefault();
           const d = ev.key === 'ArrowUp' ? -1 : 1;
@@ -192,17 +192,17 @@ function pmRender() {
   if (sub) sub.textContent = pmRows.length ? pmRows.length + ' 行' : '';
 }
 
-/** 从 Excel 直接复制两列粘进来：多行/制表符 → 批量填充 */
+/** Paste two columns copied straight from Excel: multiple rows/tabs → bulk fill */
 function pmPaste(ev, ri, ci) {
   const dt = ev.clipboardData || window.clipboardData;
   const text = dt && dt.getData('text');
-  if (!text || !/[\t\n]/.test(text)) return;      // 单值粘贴走浏览器默认
+  if (!text || !/[\t\n]/.test(text)) return;      // single-value paste falls through to the browser default
   ev.preventDefault();
   const lines = text.replace(/\r/g, '').split('\n').filter((s) => s.trim() !== '');
   lines.forEach((line, k) => {
     const parts = line.split(/[\t,;]+/).map((s) => s.trim());
     const cols = ci === 0 ? [parts[0], parts[1]] : [parts[0], parts[1]];
-    // 目标行 = 当前行 + k（ci=1 时仍按两列顺序填，避免只填一列的空洞）
+    // target row = current row + k (with ci=1 still fill both columns in order, to avoid a gap in one column)
     const ti = ri + k;
     while (pmRows.length <= ti) pmRows.push({ z: '', v: '' });
     if (cols[0] !== undefined) pmRows[ti].z = cols[0];
@@ -236,13 +236,13 @@ function pmNum(s) {
   return cleaned === '' ? NaN : parseFloat(cleaned);
 }
 
-/** 保存：校验 → 写进 S.profile.points（**只有这里才算启用**） */
+/** Save: validate → write into S.profile.points (**only this enables the profile**) */
 function pmSave() {
   const pts = [];
   for (let i = 0; i < pmRows.length; i++) {
     const zs = String(pmRows[i].z).trim();
     const vs = String(pmRows[i].v).trim();
-    if (zs === '' && vs === '') continue;          // 空行跳过
+    if (zs === '' && vs === '') continue;          // skip empty rows
     const z = pmNum(zs); const v = pmNum(vs);
     if (!isFinite(z) || !isFinite(v)) { pmErr('第 ' + (i + 1) + ' 行不是有效数字'); return; }
     if (z < 0 || z > 600) { pmErr('第 ' + (i + 1) + ' 行高度需在 0–600 m'); return; }
@@ -263,7 +263,7 @@ function pmSave() {
   syncProfileUI();
 }
 
-/* ---------------- xlsx 解析：zip（中央目录 + deflate-raw）+ sheet XML ---------------- */
+/* ---------------- xlsx parsing: zip (central directory + deflate-raw) + sheet XML ---------------- */
 async function pmInflateRaw(bytes) {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('当前浏览器不支持解压 xlsx，请改用 CSV');
@@ -316,7 +316,7 @@ async function pmUnzip(buf) {
 async function pmParseXlsx(buf) {
   const zip = await pmUnzip(buf);
   const dec = new TextDecoder('utf-8');
-  // 共享字符串
+  // shared strings
   const shared = [];
   const ssXml = await zip.read('xl/sharedStrings.xml');
   if (ssXml) {
@@ -378,8 +378,8 @@ async function pmImportFile(file) {
   } else {
     const buf = await file.arrayBuffer();
     let text = new TextDecoder('utf-8').decode(buf);
-    if (text.includes('\uFFFD')) {                 // 不是 UTF-8，按 GBK 再试（Excel 导出的中文 CSV）
-      try { text = new TextDecoder('gbk').decode(buf); } catch (e) { /* 忽略 */ }
+    if (text.includes('\uFFFD')) {                 // not UTF-8, retry as GBK (Chinese CSV exported from Excel)
+      try { text = new TextDecoder('gbk').decode(buf); } catch (e) { /* ignore */ }
     }
     pairs = pmParseCsv(text);
   }
@@ -423,7 +423,7 @@ function bindProfile() {
     try { await pmImportFile(f); } catch (e) { pmErr('导入失败：' + e.message); }
     file.value = '';
   });
-  // 点遮罩关闭（点对话框内部不关）
+  // click the overlay to close (clicks inside the dialog do not close)
   const m = $('profile-modal');
   if (m) m.addEventListener('mousedown', (ev) => { if (ev.target === m) pmClose(); });
   document.addEventListener('keydown', (ev) => {
@@ -432,9 +432,9 @@ function bindProfile() {
 }
 
 
-/* ============================== 修改密码（2026-11-25） ==============================
- * 自助改密：需要旧密码 + 新密码强度校验；成功后服务端把该账号的 `pv` 加一，
- * 其它页面/设备的令牌立刻失效；当前页面拿到新令牌，不用重新登录。
+/* ============================== Change password (2026-11-25) ==============================
+ * Self-service change: old password + new password strength check required; on success the server bumps that account's `pv` by one,
+ * tokens on other pages/devices die immediately; this page gets a new token, no re-login needed.
  */
 const PWD_RULES = [
   ['至少 12 位', (s) => s.length >= 12],
@@ -534,9 +534,9 @@ function bindPasswordChange() {
   });
 }
 
-/* ------------------------------------------------ 计算参数与预计耗时 */
-// 【2026-10-28】三条滑杆（水平分辨率 5–20 m / 垂直分辨率 2–10 m / 封顶 90–本区最高，步进 10 m）
-// + 预计耗时。估算走后端 /api/estimate（20/15/10 m 三点实测标定），前端只负责显示。
+/* ------------------------------------- Calculation params and estimated time */
+// 【2026-10-28】three sliders (horizontal resolution 5–20 m / vertical resolution 2–10 m / cap 90–district max, step 10 m)
+// + estimated duration. Estimation goes through the backend /api/estimate (calibrated on measured points at 20/15/10 m); the frontend only displays it.
 function bindSegments() {
   const rows = [
     { key: 'res', id: 'res-range', out: 'res-val', unit: ' m' },
@@ -554,11 +554,11 @@ function bindSegments() {
       scheduleEstimate();
     });
   }
-  // 封顶上限 = 本区域最高建筑（domain.json 的 max_height_original）
+  // cap upper bound = tallest building in the district (max_height_original in domain.json)
   setCapRange();
 }
 
-/** 把 S.params 反映到三条滑杆与数字上（启动 / 恢复历史时用）。 */
+/** Reflect S.params onto the three sliders and their numbers (used at startup / when restoring history). */
 function syncSegmentUI() {
   const map = [['res', 'res-range', 'res-val'], ['dz', 'dz-range', 'dz-val'],
                ['cap', 'cap-range', 'cap-val']];
@@ -571,9 +571,9 @@ function syncSegmentUI() {
   }
 }
 
-/** 封顶滑杆的范围：90 ~ 本区域原始最高建筑（步进 10 m）。
- *  【2026-10-29】按用户要求删掉滑杆下面那段小字（"可调 90–270 m…封顶只作用于
- *   本次计算"），滑杆本身照旧按本区最高建筑设上限。 */
+/** Range of the cap slider: 90 ~ original tallest building in the district (step 10 m).
+ *  【2026-10-29】the small print under the slider ("adjustable 90–270 m… the cap only applies to
+ *   this run") was removed at the user's request; the slider itself still caps at the district's tallest building. */
 function setCapRange() {
   const el = $('cap-range');
   if (!el) return;
@@ -623,8 +623,8 @@ async function syncEstimate() {
       + (est.cap_note ? '。' + est.cap_note : '')
       + ' · 估算 ±30%';
     el.classList.remove('warn', 'block');
-    // 【2026-10-28】按用户要求取消"超限禁止提交"：
-    // 超出内存/耗时建议值只做**橙色提醒**（写进 warn），「开始计算」永远可点。
+    // 【2026-10-28】"over-limit submission blocked" was removed at the user's request:
+    // exceeding the suggested memory/time only shows an **orange warning** (written into warn); the "Start calculation" button stays clickable.
     $('run').disabled = false;
     if (est.warn) {
       el.classList.add('warn');
@@ -638,9 +638,9 @@ async function syncEstimate() {
   }
 }
 
-/* ------------------------------------------------------------------ 工具 */
+/* ------------------------------------------------------------------ Utils */
 async function api(path, options) {
-  // 令牌只在内存里（见 login.js 的 LWAuth）：每个请求手动带 Authorization
+  // the token lives only in memory (see LWAuth in login.js): attach Authorization manually on every request
   const opts = Object.assign({}, options || {});
   const auth = (window.LWAuth && LWAuth.headers()) || {};
   if (auth.Authorization) {
@@ -648,7 +648,7 @@ async function api(path, options) {
   }
   const res = await fetch(path, opts);
   if (res.status === 401 && path !== '/api/login') {
-    // 会话失效（令牌没了/过期）：回登录页
+    // session invalid (token gone/expired): go back to the login screen
     location.reload();
     throw new Error('登录已失效');
   }
@@ -675,7 +675,7 @@ function dirName(deg) {
   return best[1];
 }
 
-/** 风向的可读写法：整度只写 330°，带小数时补到分（330° 12′）。 */
+/** Readable direction form: whole degrees print as 330°, fractional values add minutes (330° 12′). */
 function fmtDirValue(deg) {
   const d = ((deg % 360) + 360) % 360;
   const int = Math.floor(d);
@@ -712,7 +712,7 @@ function setLoading(on, text) {
   el.classList.toggle('hidden', !on);
 }
 
-/* ------------------------------------------------------------------ 导航 */
+/* ------------------------------------------------------------- Navigation */
 function bindNav() {
   document.querySelectorAll('.nav-tab').forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -722,18 +722,18 @@ function bindNav() {
       document.querySelectorAll('.view').forEach((v) => {
         v.classList.toggle('hidden', !v.classList.contains('view-' + view));
       });
-      // 主侧栏（当前风场）切到历史页时要收起 —— 否则它会一直占着位置，
-      // 让「历史记录」页看起来"没切换"。
+      // The main sidebar (current wind field) must collapse on the history page — otherwise it keeps its space,
+      // making the "History" page look like it did not switch.
       const main = $('sidebar');
       if (main) main.classList.toggle('hidden', view !== 'current');
       if (view === 'history') HistoryPanel.load();
-      // 3D 画布需要重新计算尺寸
+      // the 3D canvas needs its size recalculated
       setTimeout(() => window.dispatchEvent(new Event('resize')), 80);
     });
   });
 }
 
-/* ------------------------------------------------------------------ 控件 */
+/* --------------------------------------------------------------- Controls */
 function bindControls() {
   const speedRange = $('speed-range');
   const speedNum = $('speed');
@@ -742,7 +742,7 @@ function bindControls() {
 
   function syncSpeed(v) { $('beaufort').textContent = beaufort(v); }
 
-  // ---- 风向：十进制度 / 度分秒 双模式，统一存到 S.directionDeg ----
+  // ---- wind direction: decimal degrees / DMS dual mode, always stored in S.directionDeg ----
   const dirDec = $('direction');
   const ddEl = $('dir-dd');
   const mmEl = $('dir-mm');
@@ -757,16 +757,16 @@ function bindControls() {
     return Math.abs(d - 360) < 1e-9 ? 0 : d;
   }
 
-  /** 写回所有表示：S、指针、方向名、（按模式）另一组输入框。 */
+  /** Write back every representation: S, needle, direction name, and (by mode) the other input group. */
   function applyDirection(deg, opts) {
     const d = norm360(deg);
     S.directionDeg = d;
-    // 指针是**穿过圆心的整条线**：线轴 = 来向↔去向。
-    //   rotate(d) 让线的一端指向"来向"d，另一端（带箭头）自然指向 d+180 = 去向。
-    // 【2026-10-30 修】原来是 rotate(180 - d)：那是把方向关于南北轴做了镜像，
-    //   所以 0°/180°（南北风）碰巧对，90°/270°（东西风）会指到相反的一侧。
+    // The needle is **a full line through the center**: its axis = from-direction ↔ to-direction.
+    //   rotate(d) points one end of the line at the from-direction d, so the other end (with the arrow) points at d+180 = to-direction.
+    // 【2026-10-30 fix】it used to be rotate(180 - d): that mirrors the direction about the north-south axis,
+    //   so 0°/180° (north/south wind) happened to be right, while 90°/270° (east/west wind) pointed to the opposite side.
     needle.style.transform = 'rotate(' + d + 'deg)';
-    // 明确写出来"从哪吹向哪"，避免"指针指着 S 却是北风"的歧义
+    // Spell out "from where to where" to avoid the ambiguity of a needle pointing S for a north wind
     const from = dirName(d), to = dirName(d + 180);
     $('dir-hint').textContent =
       from + '（' + fmtDirValue(d) + '）· 吹向' + to.slice(0, -1);
@@ -781,7 +781,7 @@ function bindControls() {
       ddEl.value = String(dd);
       mmEl.value = String(mm);
       ssEl.value = String(ss === 60 ? 0 : ss);
-      if (ss === 60) {  // 秒进位
+      if (ss === 60) {  // seconds carry
         const m2 = mm + 1;
         mmEl.value = String(m2 % 60);
         if (m2 >= 60) ddEl.value = String((dd + 1) % 360);
@@ -821,10 +821,10 @@ function bindControls() {
       syncSpeed(v);
     }
   });
-  // 初始化：把默认值写进两套输入框 + 指针
+  // init: write the defaults into both input groups + the needle
   applyDirection(parseFloat(dirDec.value) || 0);
 
-  // 风速参考高度（2026-11-12）：输入即同步标题上的高度数字
+  // reference wind height (2026-11-12): typing syncs the height number in the title
   const refHEl = $('ref-height');
   if (refHEl) {
     refHEl.addEventListener('input', syncRefHeight);
@@ -832,7 +832,7 @@ function bindControls() {
     syncRefHeight();
   }
 
-  // 计算参数（2026-10-28 新增：水平/垂直分辨率 + 封顶；改完自动刷新预计耗时）
+  // calculation params (added 2026-10-28: horizontal/vertical resolution + cap; changes auto-refresh the estimate)
   bindSegments();
   syncSegmentUI();
   syncEstimate();
@@ -874,7 +874,7 @@ function renderBasemaps() {
   });
 }
 
-/* ------------------------------------------------------------------ 地图 */
+/* -------------------------------------------------------------------- Map */
 async function reinitMap() {
   const host = $('map-host');
   host.innerHTML = '';
@@ -888,15 +888,15 @@ async function reinitMap() {
       amapSecurity: (S.health && S.health.amap_security) || '',
       mapStyle: bm.mapStyle,
   satellite: !!bm.satellite,
-      preserveView: true,          // 无缝切换：沿用当前观察位置，不复位
+      preserveView: true,          // seamless switch: keep the current view, do not reset
       onStatus: (msg) => console.info('[map]', msg),
     });
     keepViewOnce = true;
     S.mapReady = ok;
     if (ok) {
       Map3D.setLegend(S.legend);
-      // 每帧画完刷新徽标：交互中节流 500 ms 即可，
-      // 但**交互结束后的那一帧必须刷**，否则徽标会停在中途的低细节数字上。
+      // refresh the badge after each drawn frame: a 500 ms throttle is enough while interacting,
+      // but **the frame right after interaction ends must refresh**, otherwise the badge stops at an intermediate low-detail number.
       Map3D.setDrawCallback(() => {
         const now = performance.now();
         if (!Map3D.info().interacting || now - lastBadgeAt >= 500) {
@@ -921,7 +921,7 @@ async function reinitMap() {
   }
 }
 
-/* 把当前渲染状态明确告诉用户，避免"什么都没有但不知道为什么" */
+/* Tell the user the current render state explicitly, so "nothing shows and no idea why" cannot happen */
 function reportRenderMode() {
   const inf = Map3D.info();
   const errs = inf.errors || [];
@@ -932,8 +932,8 @@ function reportRenderMode() {
     setNote('底图加载失败，已切换为无底图模式（风场与建筑照常显示）：'
             + errs.join('；'));
   } else if (inf.softwareGL) {
-    // 实测拖动时主线程 65% 花在高德自身的 3D 渲染上；浏览器一旦回退到
-    // 软件渲染，这项会慢好几倍。这句话是给用户的可执行提示，不是借口。
+    // Measured while dragging: 65% of the main thread goes to AMap's own 3D rendering; once the browser falls back
+    // to software rendering this gets several times slower. This note is an actionable hint for the user, not an excuse.
     setNote('检测到浏览器正在用「软件渲染」（未启用硬件加速）——'
             + '底图拖动会明显掉帧。可在 设置 → 系统 → 使用硬件加速模式 打开后重启浏览器；'
             + '或在地址栏访问 chrome://gpu 确认。');
@@ -952,7 +952,7 @@ function reportRenderMode() {
           + ` | 俯仰 ${inf.pitch}° 方位 ${inf.bearing}°`
           + (inf.perf ? ` | ${inf.perf.frameMs} ms · ${inf.dynScale}×` : '');
     if (!inf.drawnCells) {
-      // 用户主动关掉风场图层时不该报"实绘 0 个"——那是正常的
+      // "0 drawn" must not be reported when the user turned the wind layer off — that is normal
       if (!inf.showWind) {
         cls = 'ok';
         label = `风场图层已关闭 · 建筑 ${inf.drawnBuildings.toLocaleString()} 栋`
@@ -986,9 +986,9 @@ async function ensureBuildings() {
   }
 }
 
-/* 历史树木倒伏点位（静态数据：shp → build_trees.py → static/trees_points.json）
- * 坐标系：源 shp 为 EPSG:4526（与引擎同系），JSON 里已是 WGS84 经纬度，
- * 前端绘制时再由 map3d 加上 GCJ-02 偏移以贴合高德底图。 */
+/* Historical tree-fall points (static data: shp → build_trees.py → static/trees_points.json)
+ * CRS: the source shp is EPSG:4526 (same system as the engine); the JSON already holds WGS84 lon/lat,
+ * and map3d adds the GCJ-02 offset at draw time so it fits the AMap basemap. */
 let treesLoaded = false;
 async function ensureTrees() {
   if (treesLoaded) return;
@@ -1000,7 +1000,7 @@ async function ensureTrees() {
   if (cb) Map3D.toggleTrees(cb.checked);
 }
 
-/* -------------------------------------------------------------- 结果加载 */
+/* ----------------------------------------------------------- Result loading */
 async function loadResultInto3D() {
   if (!S.jobId) {
     setNote('没有可显示的结果。请先「开始计算」，或到「历史记录」页选一条。');
@@ -1022,9 +1022,9 @@ async function loadResultInto3D() {
     $('s-gf').textContent = legend.gust_factor;
     renderStats(meta);
 
-    // 计算域与风场数据本身就是 GCJ-02（与高德底图同基准），
-    // 所以这里**不做** WGS84→GCJ 的换算（详见 map3d.js 里 useGcj 的说明）。
-    // 切换底图后的第一次加载保留用户已调好的视野，不重新适配。
+    // the domain and wind data are already GCJ-02 (same datum as the AMap basemap),
+    // so **no** WGS84→GCJ conversion happens here (see the useGcj notes in map3d.js).
+    // the first load after a basemap switch keeps the view the user adjusted instead of re-fitting.
     if (keepViewOnce) {
       keepViewOnce = false;
     } else {
@@ -1044,8 +1044,8 @@ async function loadResultInto3D() {
 function renderLegend(levels) {
   const box = $('legend-items');
   box.innerHTML = '';
-  // 从高到低排列；最高一级只有下限（≥ 24），其余用"本级下限 – 上一级下限"。
-  // 旧写法对最低一级输出的是 "≥ 0" —— 那等于"全部"，是错的。
+  // ordered high to low; the top level has only a lower bound (≥ 24), the rest use "this level's lower bound – previous level's lower bound".
+  // the old code printed "≥ 0" for the lowest level — that equals "everything" and was wrong.
   const rev = levels.slice().reverse();
   for (let i = 0; i < rev.length; i++) {
     const lv = rev[i];
@@ -1076,17 +1076,17 @@ function renderStats(meta) {
   $('s-mean').textContent = fmt(st.hws_mean, 2);
   $('s-cells').textContent = (st.n_cells_valid || 0).toLocaleString();
 
-  // 左下角"每个方格 = ? m"：跟随本次结果的真实网格（分辨率现在是可选的）
+  // bottom-left "each cell = ? m": follow the real grid of this result (resolution is now optional)
   const mesh = st.cell_size_m
     || (meta.raster_from_fgb && meta.raster_from_fgb.cell_size_m)
     || (S.job && S.job.horizontal_res);
   if (mesh) updateMeshLabel(mesh);
 
-  // 分级占比来源有两条路：
-  //   · /meta       -> level_ratio 在顶层（render_risk_png 的返回）
-  //   · /gridmeta   -> level_ratio 在 stats 里（export_cell_grid 的返回）
-  // 历史事故（2026-09-28 修）：只读顶层时，/gridmeta 把统计覆盖成空对象，
-  // 左下角「分级面积占比 / 高风险面积占比」就恒显示 0.0%。
+  // Level ratios come from two paths:
+  //   · /meta       -> level_ratio at top level (return value of render_risk_png)
+  //   · /gridmeta   -> level_ratio inside stats (return value of export_cell_grid)
+  // Past incident (fixed 2026-09-28): reading only the top level let /gridmeta overwrite the stats with an empty object,
+  // so the bottom-left "level area share / high-risk area share" always showed 0.0%.
   const levelRatio = meta.level_ratio || (meta.stats && meta.stats.level_ratio) || {};
   const high = (levelRatio['高'] || 0) + (levelRatio['很高'] || 0)
              + (levelRatio['极高'] || 0);
@@ -1097,7 +1097,7 @@ function renderStats(meta) {
   const order = ['极高', '很高', '高', '中', '低'];
   const colorOf = { '极高': '#d7191c', '很高': '#fdae61', '高': '#ffffbf',
                     '中': '#abd9e9', '低': '#2c7bb6' };
-  // 用逐级阈值统计（后端给了 level_ratio 时优先用它）
+  // Count with per-level thresholds (prefer the backend's level_ratio when provided)
   for (const nm of order) {
     const v = levelRatio[nm] || 0;
     const el = document.createElement('div');
@@ -1110,10 +1110,10 @@ function renderStats(meta) {
     box.appendChild(el);
   }
 
-  // 遮蔽说明（2026-10-28：按需求删掉了这行小字，仅保留统计数字）
+  // Shielding note (2026-10-28: this small print was removed on request, only the statistics remain)
 }
 
-/* ------------------------------------------------------------------ 提交 */
+/* ------------------------------------------------------------------ Submit */
 async function prepareDomain() {
   $('prepare').disabled = true;
   showDomainPanel(true);
@@ -1185,8 +1185,8 @@ async function submitJob() {
   }
 }
 
-/* 进度区贴在「开始计算」下面（2026-10-29 挪过去的）：提交后把它滚进视野，
- * 否则窗口一矮，点了按钮屏幕上看不到任何变化（那块正好在折叠线以下）。 */
+/* The progress block sits below the "Start calculation" button (moved there 2026-10-29): scroll it into view after submitting,
+ * otherwise on a short window clicking the button changes nothing visible (that block sits just below the fold). */
 function scrollToStatus() {
   const el = $('status');
   if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
@@ -1227,9 +1227,9 @@ async function pollJob() {
   }
 }
 
-/* 取消计算：点一次变成"确认取消？"，3 秒内再点一次才真的取消（避免误触）。
- * 计算要跑 30–40 分钟且没有中间检查点，所以取消是**丢弃式中断**：
- * 后端会杀掉整棵子进程树（runner 内部还有 JVM），半成品不进缓存。 */
+/* Cancel: the first click turns into "Confirm cancel?", a second click within 3 s really cancels (mis-click guard).
+ * A run takes 30–40 minutes with no intermediate checkpoint, so cancel is a **discarding abort**:
+ * the backend kills the whole child process tree (the runner contains a JVM), and partial output never enters the cache. */
 let cancelArmed = 0;
 async function cancelJob() {
   const btn = $('cancel');
@@ -1271,7 +1271,7 @@ async function cancelJob() {
 
 async function onJobFinished(job) {
   S.job = job;
-  S.jobId = job.job_id;          // 现在显示的是这个任务的结果
+  S.jobId = job.job_id;          // this job's result is now what is displayed
   S.activeJobId = null;
   setStatus('done', '计算完成', 100, job);
   $('s-time').textContent = fmtTime(job.elapsed_s);
@@ -1280,7 +1280,7 @@ async function onJobFinished(job) {
   if (S.jobId && S.mapReady) {
     await loadResultInto3D();
   } else if (S.jobId) {
-    // 3D 视图未就绪时也把统计与图例填上
+    // fill in stats and legend even when the 3D view is not ready
     try {
       const base = '/api/results/' + S.jobId;
       const legend = await api(base + '/legend');
@@ -1289,7 +1289,7 @@ async function onJobFinished(job) {
       renderStats(meta);
       renderLegend(legend.levels);
       $('s-gf').textContent = legend.gust_factor;
-    } catch (e) { /* 忽略 */ }
+    } catch (e) { /* ignore */ }
   }
 
   const cached = (job.stage || '').indexOf('缓存') >= 0;
@@ -1302,7 +1302,7 @@ function setStatus(kind, text, pct, job) {
   $('status').className = 'status ' + kind;
   $('status-text').textContent = text;
   $('progress-bar').style.width = Math.max(0, Math.min(100, pct || 0)) + '%';
-  // 取消按钮只在任务进行中（排队/运行）出现
+  // the cancel button appears only while a job is active (queued/running)
   const btn = $('cancel');
   if (kind === 'running') {
     btn.classList.remove('hidden');
@@ -1330,8 +1330,8 @@ function renderLog(lines) {
   el.scrollTop = el.scrollHeight;
 }
 
-/* ------------------------------------------------------------------ 计算域 */
-/** 域面板默认收起（用户 2026-10-28 要求删掉那段小字）；只有"没准备好"时才露出来给按钮。 */
+/* ------------------------------------------------------------------- Domain */
+/** The domain panel is collapsed by default (the small print was removed at the user's request, 2026-10-28); it only reveals the button when "not ready". */
 function showDomainPanel(show) {
   const p = $('domain-panel');
   if (p) p.classList.toggle('hidden', !show);
@@ -1351,10 +1351,10 @@ async function loadDomain() {
     }
     const d = data.domain;
     S.domain = d;
-    // 域信息到手后再设"封顶滑杆"的上限（= 本区最高建筑），否则只能拿到默认值
+    // set the cap slider's upper bound (= tallest building in the district) only after the domain info arrives; otherwise only the default is available
     setCapRange();
     $('prepare').classList.add('hidden');
-    showDomainPanel(false);        // 域已就绪 → 面板收起，不再显示那段小字
+    showDomainPanel(false);        // domain ready → collapse the panel, no more small print
     return true;
   } catch (e) {
     showDomainPanel(true);
@@ -1363,7 +1363,7 @@ async function loadDomain() {
   }
 }
 
-/* ------------------------------------------------------------------ 悬停 */
+/* ------------------------------------------------------------------- Hover */
 function bindHover() {
   const host = $('map-wrap');
   host.addEventListener('mousemove', (ev) => {
@@ -1371,7 +1371,7 @@ function bindHover() {
     const r = host.getBoundingClientRect();
     const px = ev.clientX - r.left;
     const py = ev.clientY - r.top;
-    // 倒伏点位优先（它画在最上层，且比风场格子更需要精确读数）
+    // tree-fall points first (they draw on top and need a more precise read than wind cells)
     const tree = Map3D.pickTree ? Map3D.pickTree(px, py) : null;
     if (tree) {
       showTreeHover(tree, px, py);
@@ -1397,7 +1397,7 @@ function showHover(gust, hws, x, y) {
   placeHover(el, x, y);
 }
 
-/* 悬停到倒伏点位时的浮窗：日期 / 地址 / 树种 / 规格 / 处理方 */
+/* Tooltip when hovering a tree-fall point: date / address / species / spec / handler */
 function showTreeHover(t, x, y) {
   const el = $('hover-info');
   const parts = [];
@@ -1430,11 +1430,11 @@ function levelName(g, levels) {
   return nm;
 }
 
-/* ------------------------------------------------------------------ 启动 */
-/* -------------------------------------------------------------- 出图工作台
- * 2026-11-03：结果面板 → 「出图」→ 全屏工作台（风速图 / 风险区域图）。
- * 为什么不做独立页面：令牌只存在内存里（window.LWAuth），新开标签页拿不到，
- * 又不想把 token 塞进 URL。所以做成站内覆盖层，figure.js / figure.css 懒加载。
+/* ------------------------------------------------------------------- Boot */
+/* ------------------------------------------------------------ Figure workbench
+ * 2026-11-03: result panel → "Figure" → fullscreen workbench (wind speed map / risk area map).
+ * Why not a standalone page: the token lives only in memory (window.LWAuth), a new tab cannot get it,
+ * and putting the token in the URL is not wanted. So it is an in-site overlay, with figure.js / figure.css loaded lazily.
  */
 const ASSET_V = (() => {
   const s = document.querySelector('script[src*="app.js"]');
@@ -1460,10 +1460,10 @@ function loadFigureAssets() {
   });
 }
 
-/* -------------------------------------------------------------- 使用说明
- * 2026-11-11：顶栏「使用说明」→ 全屏说明（计算逻辑 / 输入参数 / 可信度）。
- * 与出图工作台同一套懒加载：首次点击才拉 help.js + help.css，版本号跟随 ASSET_V。
- * 说明正文在 help.js 里（约 30 KB），index.html 只留一个按钮。
+/* --------------------------------------------------------------------- Help
+ * 2026-11-11: top bar "Help" → fullscreen help (calculation logic / input parameters / confidence).
+ * Same lazy loading as the figure workbench: help.js + help.css are fetched on first click, version follows ASSET_V.
+ * The help body lives in help.js (about 30 KB); index.html keeps only a button.
  */
 function loadHelpAssets() {
   if (window.LWHelp) return Promise.resolve();
@@ -1532,14 +1532,14 @@ async function boot() {
     console.info('[history] 选中', item.job_id, item.wind_direction,
                  item.wind_speed);
     S.jobId = item.job_id;
-    // 同步侧栏控件，让用户知道当前显示的是哪一档风况
+    // sync the sidebar controls so the user knows which wind case is displayed
     $('speed').value = item.wind_speed;
     $('speed-range').value = item.wind_speed;
     $('direction').value = item.wind_direction;
     $('direction').dispatchEvent(new Event('input'));
     $('speed').dispatchEvent(new Event('input'));
     setRefHeight(item.ref_wind_height);
-    // 恢复风廓线类型（历史里只记类型；user 的点表不入历史，需重新填写才能重算）
+    // restore the profile type (history records the type only; a user point table is not stored, refill it to recompute)
     if ($('profile-type') && item.profile_type) {
       $('profile-type').value = item.profile_type;
       syncProfileUI();
@@ -1548,7 +1548,7 @@ async function boot() {
     setStatus('done', '历史结果：' + dirName(item.wind_direction)
       + ' ' + item.wind_speed + ' m/s' + hSuffix(item.ref_wind_height), 100, null);
 
-    // 切回「当前风场」页 —— 否则地图在隐藏的容器里，画出来也看不到
+    // switch back to the "Current wind field" page — otherwise the map sits in a hidden container and draws invisibly
     const curTab = document.querySelector('.nav-tab[data-view="current"]');
     if (curTab) curTab.click();
 
@@ -1566,8 +1566,8 @@ async function boot() {
       : [{ id: 'none', name: '无底图', type: 'none' }];
     S.basemapIndex = 0;
     renderBasemaps();
-    // 【S4 · 2026-10-27】页脚"建筑高度封顶"改成**跟随服务端配置**，
-    //   避免再出现"页面写 90 m、实际 150 m"的旧文案。
+    // 【S4 · 2026-10-27】the footer "building height cap" now **follows the server config**,
+    //   avoiding the old "page says 90 m, actual 150 m" mismatch.
     if (S.health.height_cap) {
       const capEl = document.getElementById('cap-note');
       if (capEl) capEl.textContent = String(S.health.height_cap);
@@ -1588,23 +1588,23 @@ async function boot() {
   await reinitMap();
 }
 
-/* 若服务端还有排队/运行中的任务，恢复轮询。
- * 计算要 30–40 分钟，用户很可能刷新页面 —— 没有这一步，刷新之后就看不到
- * 进度、也没法点取消，只能干等它跑完。 */
+/* If the server still has a queued/running job, resume polling.
+ * A run takes 30–40 minutes and the user may well refresh the page — without this step, after a refresh there is no
+ * progress and no way to cancel, only waiting for it to finish. */
 async function resumeRunningJob() {
   try {
     const data = await api('/api/jobs');
     const items = data.jobs || [];
     const isLive = (j) => j.status === 'running' || j.status === 'queued';
-    // 提交非 10 m/s 时会有两条任务：10 m/s 参考档（running）+ 派生档（queued）。
-    // **必须优先恢复派生档**，否则参考档一算完就把 S.jobId 设成它，
-    // 屏幕上显示的是 10 m/s 的结果，而不是用户请求的风速（2026-11-04 修）。
+    // Submitting a speed other than 10 m/s creates two jobs: the 10 m/s reference job (running) + derived job (queued).
+    // **the derived job must be restored first**, otherwise once the reference job finishes it sets S.jobId,
+    // and the screen shows the 10 m/s result instead of the speed the user requested (fixed 2026-11-04).
     const live = items.find((j) => isLive(j) && j.derived_from)
       || items.find(isLive);
     if (!live) return;
-    // 注意：这里只设置**进行中任务**的 id，不要去动 S.jobId ——
-    // 那是"当前正在显示的结果"，改了会让页面去加载一个还没产出结果的任务
-    // （实测会报 grid HTTP 404）。
+    // Note: set only the **active job** id here, never touch S.jobId —
+    // that is "the result currently displayed"; changing it makes the page load a job that has not produced a result yet
+    // (measured: it raises grid HTTP 404).
     S.activeJobId = live.job_id;
     S.job = live;
     setStatus('running', live.stage || '计算中', live.progress || 0, live);
@@ -1616,10 +1616,10 @@ async function resumeRunningJob() {
   }
 }
 
-/* 启动时自动恢复最近一次已完成的结果。
+/* Auto-restore the most recent finished result at startup.
  *
- * 为什么需要：计算要几十分钟，用户很可能关掉页面等、或者服务重启过。
- * 没有这一步，重新打开页面就"什么都没有"，看起来像功能坏了。
+ * Why: a run takes tens of minutes, the user may well close the page and wait, or the service may have restarted.
+ * Without this step reopening the page shows "nothing", which looks like a broken feature.
  */
 async function restoreLastResult() {
   try {
@@ -1637,7 +1637,7 @@ async function restoreLastResult() {
     $('direction').value = last.wind_direction;
     $('direction').dispatchEvent(new Event('input'));
     $('speed').dispatchEvent(new Event('input'));
-    // 恢复上次的 分辨率 / dz / 封顶，并让"预计耗时"和"每个方格"跟着一致
+    // restore the previous resolution / dz / cap and keep the "estimated time" and "each cell" labels consistent
     if (last.horizontal_res) S.params.res = last.horizontal_res;
     if (last.vertical_res) S.params.dz = last.vertical_res;
     if (last.height_cap) S.params.cap = last.height_cap;
@@ -1658,12 +1658,12 @@ async function restoreLastResult() {
   }
 }
 
-/* ------------------------------------------------------------------ 启动
- * 会话令牌只存在内存里（用户 2026-10-29 要求：**刷新页面 / 关掉页面都要重新登录**），
- * 所以每次加载页面必然是"未登录"，直接起登录页：
- *   · 登录成功的那一刻就开始 boot()，2 秒转场放完正好接着用
- *     （地图/风场/建筑都在后台加载）；
- *   · 令牌不写 cookie、不写 localStorage —— 页面一重载就没了，这是故意的。 */
+/* ------------------------------------------------------------------- Boot
+ * The session token lives only in memory (user request 2026-10-29: **refreshing or closing the page requires a fresh login**),
+ * so every page load necessarily starts "logged out" and goes straight to the login screen:
+ *   · boot() starts the moment login succeeds, so it is ready when the 2 s transition ends
+ *     (map/wind/buildings all load in the background);
+ *   · the token is written to no cookie and no localStorage — it is gone as soon as the page reloads, which is intentional. */
 function showApp() {
   document.body.classList.remove('pre-auth');
 }
@@ -1677,7 +1677,7 @@ function dropLoginScreen() {
 }
 
 async function start() {
-  if (!window.LoginScreen) {          // 登录模块没加载出来 → 兜底直接进首页
+  if (!window.LoginScreen) {          // login module did not load → fall back to entering the app directly
     console.warn('[boot] 登录模块缺失，跳过登录');
     showApp();
     dropLoginScreen();
@@ -1686,7 +1686,7 @@ async function start() {
   }
   let booted = false;
   LoginScreen.init({
-    onLogin: () => {                  // 登录成功：先放首页出来，再并行加载
+    onLogin: () => {                  // login ok: show the app first, then load in parallel
       showApp();
       if (booted) return;
       booted = true;
@@ -1698,9 +1698,9 @@ async function start() {
 
 document.addEventListener('DOMContentLoaded', start);
 
-/* 调试出口：控制台可用 `App.debug()` 拿到底图/渲染器做对齐与性能体检
- * （例如 `App.debug().Map3D.debugAlign()` 看格子与底图的投影误差）。
- * 只挂一个只读引用，不影响任何业务逻辑。 */
+/* Debug hook: in the console `App.debug()` exposes the basemap/renderer for alignment and performance checks
+ * (e.g. `App.debug().Map3D.debugAlign()` shows the projection error between cells and the basemap).
+ * Only a read-only reference is attached; no business logic is affected. */
 window.App = {
   get state() { return S; },
   get Map3D() { return Map3D; },

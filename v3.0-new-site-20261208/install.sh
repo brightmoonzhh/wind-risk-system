@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 # =============================================================================
-# LIWAN 风风险图 · 一键部署脚本
+# LIWAN wind-risk map · one-click deployment script
 #
-#   在线部署（有外网，依赖已装好）：
+#   Online deployment (internet available, dependencies already installed):
 #     sudo bash install.sh --root /opt/liwan --engine /opt/liwan-engine \
-#          --port 8080 --amap-key <高德JS-API-KEY> [--amap-sec <安全密钥>] \
-#          [--venv /opt/liwan-venv] [--user <运行用户>]
+#          --port 8080 --amap-key <AMap JS-API-KEY> [--amap-sec <security key>] \
+#          [--venv /opt/liwan-venv] [--user <run user>]
 #
-#   离线部署（完全没有外网）：
+#   Offline deployment (no internet at all):
 #     sudo bash install.sh --offline --wheelhouse ./wheelhouse \
 #          --root /opt/liwan --engine /opt/liwan-engine --port 8080
 #
-#   只做五件事：铺文件 → （离线时）建 venv 装依赖 → 写 .env → 装 systemd → 起服务。
-#   **不需要改动任何源码。**
+#   Does five things only: lay files → (offline) create venv + install deps → write .env → install systemd → start service.
+#   **No source code changes required.**
 #
-#   可选参数：
-#     --host a,b        额外允许的 Host（默认自动加 hostname / 127.0.0.1 / localhost / 本机 IP）
-#     --users <file>    账号表（work/users.json）来源；不给则沿用目标目录里已有的
-#     --password <str>  .env 里的应急登录口令（仅当 work/users.json 缺失时生效）；不给则随机生成
-#     --allow-bypass    开启免密登录（仅演示用，默认关闭）
-#     --no-hosts        不写 /etc/hosts（默认会补一行 "127.0.0.1 <本机主机名>"）
-#     --skip-deps       跳过依赖体检
-#     --no-service      只铺文件，不装 systemd
+#   Optional parameters:
+#     --host a,b        extra allowed Hosts (by default auto-adds hostname / 127.0.0.1 / localhost / local IP)
+#     --users <file>    account table (work/users.json) source; if omitted, reuse the one already in the target dir
+#     --password <str>  emergency login password in .env (effective only when work/users.json is missing); random if omitted
+#     --allow-bypass    enable password-less login (demo only, off by default)
+#     --no-hosts        do not write /etc/hosts (by default appends "127.0.0.1 <local hostname>")
+#     --skip-deps       skip dependency check
+#     --no-service      lay files only, do not install systemd
 # =============================================================================
 set -euo pipefail
 
@@ -83,7 +83,7 @@ echo "==> 端口       : $PORT"
 echo "==> 模式       : $([ "$OFFLINE" = "1" ] && echo '离线（不联网）' || echo '在线')"
 echo "==> 主机名     : $HOSTNAME_SHORT（IP ${LOCAL_IP:-未知}）"
 
-# ---------------------------------------------------------------- 离线：建 venv
+# ---------------------------------------------------------------- offline: create venv
 if [ "$OFFLINE" = "1" ]; then
   [ -n "$WHEELHOUSE" ] || WHEELHOUSE="$HERE/wheelhouse"
   [ -d "$WHEELHOUSE" ] || { echo "❌ 离线模式需要 wheelhouse 目录：$WHEELHOUSE"; exit 2; }
@@ -125,13 +125,13 @@ cp -a "$HERE/engine/src/."   "$ENGINE/src/"
 mkdir -p "$ENGINE/tests"
 cp -a "$HERE/engine/tests/." "$ENGINE/tests/"
 
-# 计算域引导产物（有就直接用，省掉首次重建）
+# Compute-domain bootstrap artifacts (use them if present, skipping the first rebuild)
 if [ -d "$HERE/work/bootstrap" ] && [ ! -f "$ROOT/work/config/domain.json" ]; then
   cp -a "$HERE/work/bootstrap/." "$ROOT/work/config/"
   echo "    已铺计算域引导产物（domain_buildings.fgb 等）"
 fi
 
-# 账号表（可选）：只存 scrypt 哈希，0600
+# Account table (optional): stores scrypt hashes only, 0600
 if [ -n "$USERS_FILE" ]; then
   [ -f "$USERS_FILE" ] || { echo "❌ --users 指定的文件不存在：$USERS_FILE"; exit 2; }
   install -m 600 "$USERS_FILE" "$ROOT/work/users.json"
@@ -148,7 +148,7 @@ sed -e "s#@SITE_ROOT@#$ROOT#g" \
     -e "s#^LW_AMAP_SECURITY=.*#LW_AMAP_SECURITY=$AMAP_SEC#" \
     "$ENV_SRC" > "$ENV_DST"
 
-# 允许的 Host：按本次部署生成（绝不沿用模板里的旧机器）
+# Allowed Hosts: generated for this deployment (never reuse the old machine from the template)
 ALLOWED="127.0.0.1,localhost,${HOSTNAME_SHORT},${HOSTNAME_FQDN}"
 [ -n "$LOCAL_IP" ] && ALLOWED="$ALLOWED,$LOCAL_IP"
 if [ -n "$EXTRA_HOSTS" ]; then
@@ -161,7 +161,7 @@ else
   echo "LW_ALLOWED_HOSTS=$ALLOWED" >> "$ENV_DST"
 fi
 
-# 免密开关：默认关闭；只有显式 --allow-bypass 才开
+# Bypass switch: off by default; enabled only by an explicit --allow-bypass
 BYPASS=0
 [ "$ALLOW_BYPASS" = "1" ] && BYPASS=1
 if grep -q '^LW_AUTH_BYPASS=' "$ENV_DST"; then
@@ -170,7 +170,7 @@ else
   echo "LW_AUTH_BYPASS=$BYPASS" >> "$ENV_DST"
 fi
 
-# 应急口令：不给就随机生成（users.json 存在时并不生效）
+# Emergency password: generated randomly if not supplied (no effect when users.json exists)
 if [ -z "$LOGIN_PASSWORD" ]; then
   LOGIN_PASSWORD=$("$PY" -c 'import secrets;print(secrets.token_hex(8))' 2>/dev/null || echo "")
 fi
@@ -183,13 +183,13 @@ else
   echo "LW_LOGIN_PASSWORD=$LOGIN_PASSWORD" >> "$ENV_DST"
 fi
 
-# 引擎入口/沙箱根/Python
+# Engine entry / sandbox root / Python
 grep -q '^LW_ENGINE_RUNNER=' "$ENV_DST" || echo "LW_ENGINE_RUNNER=$ENGINE/tests/run_prod.sh" >> "$ENV_DST"
 grep -q '^LIWANWIND_SANDBOX=' "$ENV_DST" || echo "LIWANWIND_SANDBOX=$ROOT" >> "$ENV_DST"
 sed -i "s#^LW_ENGINE_RUNNER=.*#LW_ENGINE_RUNNER=$ENGINE/tests/run_prod.sh#" "$ENV_DST"
 sed -i "s#^LIWANWIND_SANDBOX=.*#LIWANWIND_SANDBOX=$ROOT#" "$ENV_DST"
 grep -q '^LW_PYTHON=' "$ENV_DST" || echo "LW_PYTHON=$PY" >> "$ENV_DST"
-sed -i "s#^LW_PYTHON=.*#LW_PYTHON=$PY#" "$ENV_DST"   # 引擎与站点用同一个解释器
+sed -i "s#^LW_PYTHON=.*#LW_PYTHON=$PY#" "$ENV_DST"   # engine and site share one interpreter
 chmod 600 "$ENV_DST"
 echo "    已写 $ENV_DST"
 echo "    Host 白名单：$ALLOWED"
@@ -198,7 +198,7 @@ echo "    免密登录  ：$([ "$BYPASS" = "1" ] && echo 已开启 || echo 关�
 echo "==> [4/5] 权限"
 chown -R "$USER_NAME":"$USER_NAME" "$ROOT" "$ENGINE" 2>/dev/null || true
 
-# 依赖体检（失败就不往下走，避免"服务起来了但引擎一跑就挂"）
+# Dependency check (fail fast, to avoid "service starts but the engine dies on first run")
 if [ "$SKIP_DEPS" != "1" ] && [ -f "$HERE/check_env.sh" ]; then
   echo "==> 依赖体检"
   if ! bash "$HERE/check_env.sh" --venv "$VENV" --engine "$ENGINE" --root "$ROOT" \

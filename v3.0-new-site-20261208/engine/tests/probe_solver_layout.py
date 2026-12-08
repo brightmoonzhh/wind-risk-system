@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""求解器**提速实验**：只做"数据布局改善"（不改任何浮点运算 ⇒ 可保逐位等价）
+"""Solver **speedup experiment**: only "data layout improvements" (no floating-point operation changed ⇒ bitwise equivalence preserved)
 
-实测基线（服务器）：扫描本体 **104.3 ms/轮**、**27.3 ns/单元**、
-每轮流量 ≈429 MB ⇒ 有效带宽仅 **3.8 GB/s**（远低于硬件）⇒ **访问效率差**。
+Measured baseline (server): sweep kernel **104.3 ms/iter**, **27.3 ns/cell**,
+traffic ≈429 MB per iteration ⇒ effective bandwidth only **3.8 GB/s** (far below hardware) ⇒ **poor access efficiency**.
 
-本脚本对照 5 种布局（**运算顺序、运算次数完全不变**，只换"数据从哪读"）：
-  V0 基线：`coef[i,j,k,c]`（(nx,ny,nz,9) C 序）
-  V1 **打包**：`cpack[f*9+c]`（(N,9) 连续，去掉三维索引乘法）
-  V2 **打包 7 项**：`c7[f*7+…]`（只存真正用到的 7 个 + 对角单列）
-  V3 **λ 也打包**：把 λ 也按平坦下标访问（去掉三维索引）
-  V4 V2+V3 合并
+This script compares 5 layouts (**operation order and operation count completely unchanged**, only "where the data is read from" changes):
+  V0 baseline: `coef[i,j,k,c]` ((nx,ny,nz,9) C order)
+  V1 **packed**: `cpack[f*9+c]` ((N,9) contiguous, drops the 3-D index multiplication)
+  V2 **packed 7 terms**: `c7[f*7+…]` (store only the 7 really used + the diagonal in a single column)
+  V3 **λ packed too**: λ is also accessed by flat index (drops 3-D indexing)
+  V4 V2+V3 combined
 
-⚠️ 全部变体**不改变任何一次浮点运算的顺序与次数** ⇒ 理论上逐位等价
-   （只是把"读同一个数"从不同内存布局里读）。
+⚠️ All variants **do not change the order or count of any floating-point operation** ⇒ theoretically bitwise equivalent
+   (they just read "the same number" from a different memory layout).
 """
 from __future__ import annotations
 
@@ -38,9 +38,9 @@ N = nx * ny * nz
 nc = len(cells)
 print(f"网格 {N:,}；活跃 {nc:,}")
 
-# 平坦下标
+# Flat index
 f_cell = (cells[:, 0].astype(np.int64) * ny + cells[:, 1]) * nz + cells[:, 2]
-# 7 项打包：c0,c1,c2,c3,c4,c5 与对角(6+7+8 合成 1 个)
+# 7-term packing: c0,c1,c2,c3,c4,c5 plus the diagonal (6+7+8 combined into 1)
 c7 = np.empty((nc, 7), dtype=np.float32)
 for t in range(nc):
     i, j, k = cells[t]
@@ -52,7 +52,7 @@ for t in range(nc):
     c7[t, 5] = coef[i, j, k, 5]
     c7[t, 6] = 2.0 * (coef[i, j, k, 6] + A * coef[i, j, k, 7]
                       + B * coef[i, j, k, 8])
-# (N,9) 打包（含 (i,j,k) 展平）
+# (N,9) packing (with (i,j,k) flattened)
 c9 = coef.reshape(-1, 9)
 print(f"c7 形状 {c7.shape}  {c7.nbytes/1048576:.1f} MB")
 print(f"c9 形状 {c9.shape}  {c9.nbytes/1048576:.1f} MB（= 原 coef 的视图）")
@@ -78,7 +78,7 @@ def v0(cells, lamN, lamN1, src, coef, om, A, B):
 
 @jit(nopython=True, cache=False)
 def v1(cells, lamN, lamN1, src, c9, om, A, B, ny, nz):
-    """(N,9) 连续打包；λ 仍三维。"""
+    """(N,9) contiguous packing; λ is still 3-D."""
     for t in range(cells.shape[0]):
         i = cells[t, 0]; j = cells[t, 1]; k = cells[t, 2]
         f = (i * ny + j) * nz + k
@@ -98,7 +98,7 @@ def v1(cells, lamN, lamN1, src, c9, om, A, B, ny, nz):
 
 @jit(nopython=True, cache=False)
 def v2(cells, lamN, lamN1, src, c7, om, A, B):
-    """7 项打包：省掉 (i,j,k,9) 的乘法与对角的三次读。"""
+    """7-term packing: drops the (i,j,k,9) multiplication and the third diagonal read."""
     for t in range(cells.shape[0]):
         i = cells[t, 0]; j = cells[t, 1]; k = cells[t, 2]
         den = c7[t, 6]
@@ -116,7 +116,7 @@ def v2(cells, lamN, lamN1, src, c7, om, A, B):
 
 @jit(nopython=True, cache=False)
 def v3(f_cell, lamNf, lamN1f, srcf, c9, om, A, B, ny, nz):
-    """λ 与 src 也按平坦下标访问（去掉所有三维索引乘法）。"""
+    """λ and src are also accessed by flat index (drops all 3-D index multiplications)."""
     for t in range(f_cell.shape[0]):
         f = f_cell[t]
         den = 2.0 * (c9[f, 6] + A * c9[f, 7] + B * c9[f, 8])
@@ -134,7 +134,7 @@ def v3(f_cell, lamNf, lamN1f, srcf, c9, om, A, B, ny, nz):
 
 @jit(nopython=True, cache=False)
 def v4(f_cell, lamNf, lamN1f, srcf, c7, om, A, B, ny, nz):
-    """V2 + V3：7 项打包 + 平坦 λ。"""
+    """V2 + V3: 7-term packing + flat λ."""
     for t in range(f_cell.shape[0]):
         f = f_cell[t]
         den = c7[t, 6]

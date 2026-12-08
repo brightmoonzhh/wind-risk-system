@@ -1,38 +1,38 @@
 # -*- coding: utf-8 -*-
-"""【S1】求解器系数**调色板**可行性探针（只读、只测；不写盘、不碰 H2、不用 prange）
+"""【S1】Solver-coefficient **palette** feasibility probe (read-only, measurement only; no disk writes, no H2, no prange)
 
-问题
-----
-`solver()` 里 `coefficients` 是 **(nx,ny,nz,9) float64 = 2.73 GB**（15 m
-37,879,416 格 × 72 B）。内核每轮要把活跃单元（33.97 M）的 9 个系数全读一遍
-⇒ **每轮 ≈2.45 GB**，占每轮总流量（4.15 GB）的 60%。
+Question
+--------
+In `solver()` the `coefficients` are **(nx,ny,nz,9) float64 = 2.73 GB** (15 m,
+37,879,416 cells × 72 B). The kernel must read all 9 coefficients of every active cell
+(33.97 M) each iteration ⇒ **≈2.45 GB per iteration**, 60% of the per-iteration traffic (4.15 GB).
 
-而源码事实（`build_coefficients` 末尾）：9 个数组**只可能取 {0,1} 或 {0.5,1}**
-⇒ 去重后最多 **2⁶·2³ = 512** 种 ⇒ 每格只要 9 bit，按 `uint16` 存是 68 MB。
+Source fact (end of `build_coefficients`): the 9 arrays **can only take {0,1} or {0.5,1}**
+⇒ after dedup at most **2⁶·2³ = 512** kinds ⇒ 9 bit per cell, `uint16` storage is 68 MB.
 
-本探针在**真实 15 m 数据已就位的那一刻**（`solver()` 内 coefficients/srcDiv/λ
-都在内存）测三件事：
+This probe measures three things **at the moment the real 15 m data is in place**
+(`coefficients`/`srcDiv`/λ all in memory inside `solver()`):
 
-  ① 活跃单元上 9 元组去重后的**种数 K**（判定线：K ≤ 512）
-  ② 20 轮「现核」vs「调色板核」的 **max|Δλ|**（判定线：= 0，逐位相同）
-  ③ 两核**单轮耗时**（判定线：≥1.8×，即 ≤418 ms/轮）
+  ① the number of distinct 9-tuples **K** on active cells (decision line: K ≤ 512)
+  ② **max|Δλ|** of 20 iterations, "current kernel" vs "palette kernel" (decision line: = 0, bitwise identical)
+  ③ **per-iteration time** of both kernels (decision line: ≥1.8×, i.e. ≤418 ms/iter)
 
-另外多测一种**更省流量的编码形态**（见下），避免"因为挑了较慢的那种而误杀 W7"。
+It also measures one **lower-traffic encoding form** (see below) so that "W7 gets killed because the slower form was picked" cannot happen.
 
-两种编码形态（都**按构造逐位等价**）
-------------------------------------
-  P（palette）：`code[f]` = 9 bit 打包；`palette[code]` 存 (c0..c8, den)，
-                10 张长度为 K 的小表（各 ≤4 KB，常驻 L1）——本文件按列拆成
-                p0..p8 + pd 十个一维数组，避免每格一次 80 B 行读。
-  D（decode）： 不查表，直接从 bit **算术还原**：
-                c0..c5 = float(bit)；c6..c8 = 0.5 + 0.5*float(bit)。
-                0.5/1.0 都是精确 double ⇒ 还原值与原存值逐位相同。
+Two encoding forms (both **bitwise equivalent by construction**)
+--------------------------------------------------------------
+  P (palette): `code[f]` = packed 9 bit; `palette[code]` holds (c0..c8, den),
+               10 small tables of length K (each ≤4 KB, resident in L1) —— this file splits them per
+               column into p0..p8 + pd, avoiding one 80 B row read per cell.
+  D (decode):  no table lookup, restore **arithmetically** from the bits:
+               c0..c5 = float(bit); c6..c8 = 0.5 + 0.5*float(bit).
+               0.5/1.0 are exact doubles ⇒ restored values are bitwise identical to the stored ones.
 
-  `den = 2. * (c6 + A*c7 + B*c8)` 在 P 里**按原运算序**预计算；D 里每格现算。
-  两种写法都产出**同一个 double**，再去除 ⇒ 与生产核逐位相同。
+  `den = 2. * (c6 + A*c7 + B*c8)` is precomputed in P **in the original operation order**; in D it is computed per cell.
+  Both forms produce **the same double**, then divide ⇒ bitwise identical to the production kernel.
 
-本文件只被 `WindSolver.solver()` 在 `LIWANWIND_PALETTE_PROBE=1` 时调用；
-也可以直接单跑（小网格自检）：`python -X utf8 probe_palette.py --selftest`。
+This file is only called by `WindSolver.solver()` when `LIWANWIND_PALETTE_PROBE=1`;
+it can also run standalone (small-grid self-test): `python -X utf8 probe_palette.py --selftest`.
 """
 from __future__ import annotations
 
@@ -45,19 +45,19 @@ from pathlib import Path
 import numpy as np
 from numba import jit
 
-# 系数值域：下标 0..5 取 {0,1}；6..8 取 {0.5,1}（源码 build_coefficients 末尾）
+# coefficient ranges: indices 0..5 take {0,1}; 6..8 take {0.5,1} (end of build_coefficients in the source)
 _LO = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5)
 _HI = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 _ONE = np.uint16(1)
 
 
 # ===========================================================================
-# 两个实验核：与生产核 `_solver_iterations_flat` **表达式逐字对应**
-#   只把"系数从哪读"换掉：c9[f, i] → p_i[code[f]] 或 由 bit 还原。
-#   · 生产核里 descending_y 的两个分支**文本完全相同**（方向已编码在
-#     `f_cells` 的顺序里，见 WindSolver.py:112-135），故这里只留一个循环。
-#   · eps 归约**融合进扫描循环**（W7-3 预演）：某格刚更新完，
-#     `lamN1f[f]` 是新值、`lamNf[f]` 仍是旧值，累加顺序 t=0..n-1 不变。
+# Two experimental kernels: **expression-for-expression identical** to the production kernel `_solver_iterations_flat`
+#   only "where the coefficients are read from" changes: c9[f, i] → p_i[code[f]] or restored from bits.
+#   · In the production kernel the two descending_y branches are **textually identical** (the direction
+#     is already encoded in the order of `f_cells`, see WindSolver.py:112-135), so only one loop is kept here.
+#   · The eps reduction is **fused into the sweep loop** (W7-3 rehearsal): right after a cell is updated,
+#     `lamN1f[f]` is the new value and `lamNf[f]` is still the old one, and the accumulation order t=0..n-1 is unchanged.
 # ===========================================================================
 @jit(nopython=True)
 def _iter_palette(f_cells, lamNf, lamN1f, srcf, code,
@@ -141,7 +141,7 @@ def _iter_decode(f_cells, lamNf, lamN1f, srcf, code,
 
 
 # ===========================================================================
-# 取生产核（进程内已 import 的那个；单跑时从 engine/src 导入）
+# Get the production kernel (the one already imported in this process; when run standalone, import it from engine/src)
 # ===========================================================================
 def _find_flat_kernel():
     for mod in list(sys.modules.values()):
@@ -156,12 +156,12 @@ def _find_flat_kernel():
 
 
 # ===========================================================================
-# 主探针
+# Main probe
 # ===========================================================================
 def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
               max_iter, thr, desc_y, rounds=20, warm=2, iters_total=950,
               exit_after=None):
-    """在真实 solver() 现场测调色板可行性。返回 dict（自检用）。"""
+    """Measure palette feasibility live inside solver(). Returns a dict (for the self-test)."""
     t_all = time.time()
     n3, ncols = c9.shape
     n = int(f_cells.shape[0])
@@ -169,12 +169,12 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     print("[S1] A=%r B=%r om=%r NS=%d NZ=%d thr=%r 轮数=%d"
           % (A, B, om, NS, NZ, thr, rounds))
 
-    # ---- ① 编码 + 值域核实（只对活跃单元：内核只读活跃单元的系数）----
+    # ---- ① encoding + range verification (active cells only: the kernel reads coefficients of active cells only)----
     t0 = time.time()
     code = np.zeros(n, dtype=np.uint16)
     dom = []
     for i in range(9):
-        v = c9[f_cells, i]                       # 33.97 M 个 float64（按 f 升序 ⇒ 近似顺序）
+        v = c9[f_cells, i]                       # 33.97 M float64 (f ascending ⇒ near-sequential)
         lo, hi = _LO[i], _HI[i]
         n_hi = int(np.count_nonzero(v == hi))
         n_bad = int(np.count_nonzero((v != lo) & (v != hi)))
@@ -188,7 +188,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
               % (i, lo, hi, "%g" % lo, f"{n_lo:,}", "%g" % hi, f"{n_hi:,}",
                  n_bad, flag))
 
-    # ---- ② 去重种数 ----
+    # ---- ② number of distinct kinds ----
     t0 = time.time()
     uniq, first_t = np.unique(code, return_index=True)
     dt_uniq = time.time() - t0
@@ -196,7 +196,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     print("[S1] 9 元组种数 K = %d（上限 512 = 2^6·2^3）%s"
           % (K, "  ✅" if K <= 512 else "  ❌ 超上限"))
 
-    # ---- ③ palette（按列拆成一维小表；按**原始 9bit 码**直接定址，未用槽位恒 0）----
+    # ---- ③ palette (split into 1-D small tables per column; addressed directly by the **original 9-bit code**, unused slots stay 0)----
     rep_f = f_cells[first_t]
     pal = np.zeros((512, 10), dtype=np.float64)
     pal[uniq, :9] = c9[rep_f, :]
@@ -204,7 +204,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     p0, p1, p2, p3, p4, p5, p6, p7, p8, pd = (
         np.ascontiguousarray(pal[:, i]) for i in range(10))
 
-    # 编码↔系数 双射自检（逐种比对：由 bit 还原的值 == 原存值）
+    # code↔coefficient bijection self-check (per kind: value restored from the bits == stored value)
     dec = np.empty((K, 9), dtype=np.float64)
     for i in range(9):
         bit = ((uniq >> np.uint16(i)) & _ONE).astype(np.float64)
@@ -213,7 +213,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     print("[S1] 编码↔系数 双射自检：%d 种里 %d 个不一致 %s"
           % (K, n_rt, "✅" if n_rt == 0 else "❌"))
 
-    # ---- ④ 三核 20 轮 A/B ----
+    # ---- ④ A/B of the three kernels over 20 iterations ----
     flat = _find_flat_kernel()
     srcf = srcDiv.reshape(-1)
     init = np.array(lamN.reshape(-1), copy=True)
@@ -225,7 +225,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
         bufA[:] = init
         bufB[:] = init
 
-    # 基线（生产核，int64 f_cells，原样）
+    # baseline (production kernel, int64 f_cells, as-is)
     flat(f_cells, bufA, bufB, srcf, c9, om, A, B, NS, NZ, max(1, warm), thr, desc_y)
     _reset()
     t0 = time.perf_counter()
@@ -233,7 +233,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     ms_base = (time.perf_counter() - t0) * 1000.0 / rounds
     base_res = bufB.copy()
 
-    # P：palette + int32 f_cells
+    # P: palette + int32 f_cells
     _iter_palette(f32, bufA, bufB, srcf, code, p0, p1, p2, p3, p4, p5, p6, p7, p8, pd,
                   om, A, B, NS, NZ, max(1, warm), thr)
     _reset()
@@ -243,7 +243,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     ms_pal = (time.perf_counter() - t0) * 1000.0 / rounds
     d_pal = _diffstat(bufB, base_res)
 
-    # D：算术解码 + int32 f_cells
+    # D: arithmetic decode + int32 f_cells
     _iter_decode(f32, bufA, bufB, srcf, code, om, A, B, NS, NZ, max(1, warm), thr)
     _reset()
     t0 = time.perf_counter()
@@ -251,7 +251,7 @@ def run_probe(f_cells, lamN, lamN1, srcDiv, c9, om, A, B, NS, NZ,
     ms_dec = (time.perf_counter() - t0) * 1000.0 / rounds
     d_dec = _diffstat(bufB, base_res)
 
-    # ---- ⑤ 打印 ----
+    # ---- ⑤ print ----
     print("[S1] 20 轮 max|Δλ|：palette=%r（%s 格）  decode=%r（%s 格）"
           % (d_pal[0], f"{d_pal[1]:,}", d_dec[0], f"{d_dec[1]:,}"))
     print("[S1] ms/轮：现核=%.1f  palette=%.1f（%.2f×）  decode=%.1f（%.2f×）"
@@ -287,7 +287,7 @@ def _diffstat(a, b):
 
 
 # ===========================================================================
-# 小网格自检（不依赖引擎、不碰 H2）
+# Small-grid self-test (does not depend on the engine, does not touch H2)
 # ===========================================================================
 def _selftest():
     rng = np.random.default_rng(20261022)

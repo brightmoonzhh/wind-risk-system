@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""P1：把 buildings_3d.bld.json 烘成 WebGL 用的建筑瓦片（.lwgeo，v2）。
+"""P1: bake buildings_3d.bld.json into building tiles for WebGL (.lwgeo, v2).
 
-**v2 与 v1 的区别**：不再为每个 LOD 存一份几何。每瓦片只存一份网格，
-建筑按"体量分"降序排列，LOD = **索引前缀长度**：
-    分 = max(面积/50, 高度/8)
-    L0 = 全部；L1 = 分 >= 1；L2 = 分 >= 4
-客户端画 LOD k 时只需 drawElements(count = lodIdx[k])。
-体积因此从 78.5 MB 降到约 1/3，文件数从 3337 降到 233。
+**v2 vs v1**: geometry is no longer stored once per LOD. Each tile stores a single mesh,
+buildings are sorted by "mass score" descending, and LOD = **index prefix length**:
+    score = max(area/50, height/8)
+    L0 = all; L1 = score >= 1; L2 = score >= 4
+To draw LOD k the client only needs drawElements(count = lodIdx[k]).
+Size thus drops from 78.5 MB to about 1/3, and file count from 3337 to 233.
 
-用法：
+Usage:
     python3 bake_buildings.py --input <buildings_3d.bld.json> --out <dir> [--zoom 16]
 
-文件头（小端）：
+Header (little endian):
     magic 4s "LWG2" | ver u16=2 | lodN u8 | flags u8
     nVert u32 | nIdx u32
-    originX f64 | originY f64                       mercator 米，瓦片左下角
-    bboxLonMin f32 | bboxLatMin f32 | bboxLonMax f32 | bboxLatMax f32   （几何实际范围）
+    originX f64 | originY f64                       mercator meters, tile lower-left corner
+    bboxLonMin f32 | bboxLatMin f32 | bboxLonMax f32 | bboxLatMax f32   (actual geometry extent)
     lodN × (nBuildings u32, nIdx u32)
-顶点（步长 10B）：int16 x, int16 y, int16 z（0.1 m，相对 origin）, uint8 r,g,b
-索引：uint32
+Vertices (stride 10B): int16 x, int16 y, int16 z (0.1 m, relative to origin), uint8 r,g,b
+Indices: uint32
 """
 
 import argparse
@@ -126,8 +126,9 @@ def ear_clip(pts):
     if len(idx) == 3:
         out.append((idx[0], idx[1], idx[2]))
     elif len(idx) > 3:
-        # 耳切没能把多边形吃完（自交/退化环）——**不要**用扇面硬凑，
-        # 那会生成横跨整栋楼的大三角形。直接放弃屋顶，只留墙。
+        # ear clipping failed to consume the whole polygon (self-intersection/degenerate ring) — do **not**
+        # force it with a triangle fan, that would generate large triangles spanning the whole building.
+        # Drop the roof and keep the walls only.
         return None
     return out
 
@@ -176,7 +177,7 @@ def build_mesh(bld, ox, oy):
         verts.append((x, y, h, (int(min(255, rr)), int(min(255, rg)), int(min(255, rb)))))
     tri = ear_clip(clean)
     if tri is None:
-        return verts, idx, False          # 屋顶失败：只有墙
+        return verts, idx, False          # roof failed: walls only
     for (a, b, c) in tri:
         idx.extend((base + a, base + b, base + c))
     return verts, idx, True
@@ -184,7 +185,7 @@ def build_mesh(bld, ox, oy):
 
 def encode(ox, oy, bbox, verts, idx, lod_counts):
     nv, ni = len(verts), len(idx)
-    # bbox 用 f64：f32 在 113.26° 只有约 1e-5°（≈1 m）精度，做裁剪会误杀边缘建筑
+    # bbox in f64: f32 has only ~1e-5° (≈1 m) precision at 113.26°, clipping would wrongly kill edge buildings
     head = struct.pack("<4sHBBII dd dddd", MAGIC, VER, len(lod_counts), 0,
                        nv, ni, ox, oy, bbox[0], bbox[1], bbox[2], bbox[3])
     for (nb, nidx) in lod_counts:
@@ -216,7 +217,7 @@ def main():
     out = Path(a.out)
     (out / "buildings").mkdir(parents=True, exist_ok=True)
 
-    # 分桶（按质心）+ 每栋体量分
+    # bucketing (by centroid) + per-building mass score
     buckets = {}
     for b in blds:
         ring = b.get("ring") or []
@@ -239,11 +240,11 @@ def main():
     tiles = []
     for (tx, ty) in sorted(buckets):
         items = buckets[(tx, ty)]
-        items.sort(key=lambda t: -t[0])          # 体量分降序 → LOD 就是前缀
+        items.sort(key=lambda t: -t[0])          # mass score descending → LOD is just a prefix
         minx, miny, _, _ = tile_merc_bounds(tx, ty, z)
         ox, oy = minx, miny
         verts_all, idx_all = [], []
-        lens = []                                    # [(score, 该栋索引数)]，按体量降序
+        lens = []                                    # [(score, index count of that building)], mass descending
         for (score, b, area, h) in items:
             mesh = build_mesh(b, ox, oy)
             if not mesh:
@@ -257,7 +258,7 @@ def main():
             lens.append((score, len(ii)))
         if not verts_all:
             continue
-        # LOD = 索引前缀：按体量降序累加，遇到低于阈值的就停
+        # LOD = index prefix: accumulate in mass-descending order, stop at the first one below the threshold
         acc = 0
         n = 0
         lods = []
@@ -273,7 +274,7 @@ def main():
                 if pick:
                     nn, aa = pick[-1][1], pick[-1][2]
             lod_counts.append((nn, aa))
-        # 几何实际范围（lon/lat）
+        # actual geometry extent (lon/lat)
         xs = [v[0] for v in verts_all]
         ys = [v[1] for v in verts_all]
 

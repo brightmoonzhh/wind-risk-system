@@ -44,7 +44,7 @@ function fail(msg) {
   console.error(msg);
 }
 
-/* 图例颜色（与主程序一致） */
+/* Legend colors (consistent with the main program) */
 const LEVELS = [
   { min: 0,  color: '#2c7bb6' },
   { min: 8,  color: '#abd9e9' },
@@ -59,14 +59,14 @@ function colorFor(g) {
 }
 
 async function main() {
-  // 1) 找一条已完成的任务
+  // 1) Find a completed job
   const hist = await (await fetch('/api/history')).json();
   const items = hist.items || [];
   if (!items.length) return fail('历史记录为空，没有可显示的结果');
   const jobId = items[0].job_id;
   $('s-state').textContent = '任务 ' + jobId;
 
-  // 2) 取元信息与二进制
+  // 2) Fetch metadata and the binary
   const metaR = await fetch(`/api/results/${jobId}/gridmeta`);
   if (!metaR.ok) return fail('gridmeta 请求失败 HTTP ' + metaR.status);
   const meta = await metaR.json();
@@ -83,7 +83,7 @@ async function main() {
     return fail(`数据长度不符：${data.length} vs ${W * H}`);
   }
 
-  // 3) 统计值域
+  // 3) Compute the value range
   let vmin = Infinity, vmax = -Infinity, nvalid = 0;
   for (let i = 0; i < data.length; i++) {
     const v = data[i];
@@ -98,7 +98,7 @@ async function main() {
     `${vmin.toFixed(2)} – ${vmax.toFixed(2)} m/s（阵风 ${(vmax * gf).toFixed(1)}）`;
   if (!nvalid) return fail('数据里没有任何有效值（全是 NaN）');
 
-  // 4) 画到画布：最朴素的正交投影，一格一个矩形
+  // 4) Draw to the canvas: plainest orthographic projection, one rectangle per cell
   const wrap = $('wrap');
   const cv = $('cv');
   const dpr = window.devicePixelRatio || 1;
@@ -114,7 +114,7 @@ async function main() {
   ctx.fillStyle = '#0d141b';
   ctx.fillRect(0, 0, cw, ch);
 
-  // 保持长宽比，铺满视图
+  // Keep the aspect ratio, fill the view
   const scale = Math.min(cw / W, ch / H);
   const drawW = W * scale, drawH = H * scale;
   const ox = (cw - drawW) / 2, oy = (ch - drawH) / 2;
@@ -123,8 +123,8 @@ async function main() {
                '偏移', ox.toFixed(1), oy.toFixed(1));
 
   let drawn = 0;
-  // 为了看清格子，每格留 1px 间隙需要 scale > 1；这里 scale 通常 < 1，
-  // 所以直接铺满，并用邻域采样保证每格都有颜色
+  // To see cell boundaries, a 1px gap per cell needs scale > 1; here scale is usually < 1,
+  // so fill directly, and use neighborhood sampling to ensure every cell has a color
   for (let j = 0; j < H; j++) {
     const y0 = oy + j * scale;
     const y1 = oy + (j + 1) * scale;
@@ -143,12 +143,12 @@ async function main() {
   $('s-state').textContent = drawn ? '成功' : '未画出任何格子';
   $('s-state').className = drawn ? 'ok' : 'bad';
 
-  // 边框，确认画布区域
+  // Border, to confirm the canvas area
   ctx.strokeStyle = 'rgba(58,160,255,0.6)';
   ctx.lineWidth = 1;
   ctx.strokeRect(ox, oy, drawW, drawH);
 
-  // 画布尺寸与图像数据的健全性
+  // Sanity check of canvas size and image data
   console.info('[selftest] 有效值', nvalid, '实绘', drawn);
   if (!drawn) fail('循环执行了但没有画出格子（不应发生）');
 }

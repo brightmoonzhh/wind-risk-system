@@ -1,4 +1,4 @@
-/* 管理后台样式（2026-12-04）：沿用主站的深色 + 品牌蓝 */
+/* Administration console styles (2026-12-04): same dark theme + brand blue as the main site */
 :root {
   --bg: #0b1219; --panel: #111c27; --panel2: #16222f;
   --line: #1e2c3a; --text: #dfe8f2; --muted: #8fa3b8;

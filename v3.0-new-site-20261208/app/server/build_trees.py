@@ -1,18 +1,20 @@
-﻿"""把"历史树木倒伏点位"shp 转成网站用 JSON（WGS84 经纬度 + 属性）。
+"""Convert the 'historical tree-fall points' shp into website JSON (WGS84 lon/lat + attributes).
 
-用途
-----
-· **坐标系**：源 shp 是 `EPSG:4526`（CGCS2000 / 3-degree GK zone 38，
-  False_Easting=38500000，带 38 带号）—— 与引擎计算域、栅格**完全相同**，
-  可以直接喂模型；但**网站底图是高德（GCJ-02）**，显示前必须先转 WGS84，
-  再由前端 `gcj.js` 加偏移。
-· 数据自带 `X`/`Y` 两列就是 WGS84 经纬度，本次转换会用它做**交叉校验**。
+Purpose
+-------
+· **Coordinate system**: the source shp is `EPSG:4526` (CGCS2000 / 3-degree GK zone 38,
+  False_Easting=38500000, carrying the zone-38 prefix) — **exactly the same** as the
+  engine computation domain and rasters, so it can be fed to the model directly; but the
+  **website basemap is AMap (GCJ-02)**, so it must be converted to WGS84 before display,
+  and then `gcj.js` on the frontend applies the offset.
+· The data's own `X`/`Y` columns are already WGS84 lon/lat; this conversion uses them for
+  a **cross-check**.
 
-用法
-----
+Usage
+-----
     python build_trees.py [<shp>] [<out.json>]
 
-默认输出 `app/web/static/trees_points.json`：
+Default output `app/web/static/trees_points.json`:
     {"count": 225, "crs_src": "EPSG:4526", "crs_out": "EPSG:4326",
      "points": [[lon, lat, 日期, 地址, 树种, 规格, 棵树, 所属片, 处理方, 备注], ...]}
 """
@@ -52,7 +54,7 @@ def main(argv: list[str]) -> int:
         if g is None or g.is_empty:
             continue
         lon, lat = float(g.x), float(g.y)
-        # 交叉校验：数据自带的 X/Y 就是 WGS84
+        # Cross-check: the data's own X/Y are already WGS84
         try:
             ex = abs(float(r["X"]) - lon)
             ey = abs(float(r["Y"]) - lat)

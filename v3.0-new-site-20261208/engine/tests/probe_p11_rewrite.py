@@ -1,22 +1,22 @@
 # -*- coding: utf-8 -*-
-"""P1-1' 步骤 1：**独立探针里实现新的保序并行核，并证明与串行逐位等价**。
+"""P1-1' step 1: **implement the new order-preserving parallel kernel inside an independent probe, and prove bitwise equivalence with the serial one**.
 
-设计（针对 `_solver_iterations_par` 失效的原因重新设计）
-------------------------------------------------------
-**依赖结构**（原扫描按 `(i,j,k)` 字典序，就地更新）：
-* `i` 方向 `lamN1[i-1,j,k]` —— **最外层**，可并行（`prange` 块调度满足）；
-* `j` 方向 `lamN1[i,j-1,k]` —— 中层，**必须按 j 升序**；
-* `k` 方向 `lamN1[i,j,k-1]` —— 内层，**必须按 k 升序**。
+Design (redesigned around the failure cause of `_solver_iterations_par`)
+-----------------------------------------------------------------------
+**Dependency structure** (the original sweep walks `(i,j,k)` lexicographic order and updates in place):
+* `i` direction `lamN1[i-1,j,k]` —— **outermost**, parallelizable (`prange` block scheduling satisfies it);
+* `j` direction `lamN1[i,j-1,k]` —— middle layer, **must go in ascending j**;
+* `k` direction `lamN1[i,j,k-1]` —— innermost, **must go in ascending k**.
 
-⇒ 正确并行骨架：**外层 `k` → 次外 `j`（都保序、串行）→ 内层 `i` 用 `prange`**。
-   对固定的 `(j,k)`，i 方向的依赖是"先 i-1 后 i"，正好由 `prange` 的块调度满足；
-   同时该 (j,k) 的所有活跃 i 单元都只读同一条 y/z 邻线 ⇒ **无跨线程写冲突**。
+⇒ Correct parallel skeleton: **outer `k` → next-outer `j` (both order-preserving, serial) → inner `i` via `prange`**.
+   For a fixed `(j,k)` the i dependency is "i-1 before i", which `prange` block scheduling satisfies exactly;
+   meanwhile all active i cells of that (j,k) read only the same y/z neighbor line ⇒ **no cross-thread write conflict**.
 
-⚠️ 与前核（`_solver_iterations_par`）的区别：
-   前核外层走 `pjk`（(j,k) 组）**并在内层用 `continue` 过滤**其他 (j,k) 的单元
-   —— 实测**从未命中**（零写入）⇒ 这里改为**直接按 (j,k) 建 i 列表**，不再过滤。
+⚠️ Difference from the previous kernel (`_solver_iterations_par`):
+   that kernel looped over `pjk` ((j,k) groups) in the outer loop **and filtered** cells of other (j,k)
+   **with `continue` in the inner loop** —— measured: **never hit, zero writes** ⇒ here we **build the i list directly per (j,k)** with no filtering.
 
-用法：<python> -X utf8 probe_p11_rewrite.py [--iters 1400]
+Usage: <python> -X utf8 probe_p11_rewrite.py [--iters 1400]
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-os.environ["NUMBA_THREADING_LAYER"] = "omp"          # 必须在 import numba 之前
+os.environ["NUMBA_THREADING_LAYER"] = "omp"          # must come before import numba
 
 import numpy as np                                    # noqa: E402
 from numba import jit, prange                         # noqa: E402
@@ -52,12 +52,12 @@ def _f(txt, key):
 
 @jit(nopython=True, cache=False)
 def build_jk_i(cells, nx, ny, nz):
-    """把活跃单元按 **(k, j, i)** 排布，供"外层 (k,j) 保序 + 内层 i 并行"使用。
+    """Arrange active cells by **(k, j, i)** for "outer (k,j) order-preserving + inner i parallel".
 
-    返回 `(jks, jstart, ilist)`：
-      * `jks`：`(j,k)` 对，按 **(j 升, k 升)** = 原扫描序（j 是中层、k 是内层）；
-      * `jstart[p]..jstart[p+1]`：第 p 个 (j,k) 在 `ilist` 中的区间；
-      * `ilist`：对应的 **i 值（升序）**。
+    Returns `(jks, jstart, ilist)`:
+      * `jks`: `(j,k)` pairs, ordered by **(ascending j, ascending k)** = original sweep order (j is middle, k is inner);
+      * `jstart[p]..jstart[p+1]`: slot range of the p-th (j,k) inside `ilist`;
+      * `ilist`: the corresponding **i values (ascending)**.
     """
     has = np.zeros((ny, nz), dtype=np.int8)
     for t in range(cells.shape[0]):
@@ -75,7 +75,7 @@ def build_jk_i(cells, nx, ny, nz):
                 jks[q, 0] = j
                 jks[q, 1] = k
                 q += 1
-    # 每个 (j,k) 的 i 列表（cells 已按 i 升序 ⇒ 顺序追加即为升序）
+    # i list for each (j,k) (cells are already ascending in i ⇒ appending in order keeps it ascending)
     cnt = np.zeros(n_pk, dtype=np.int32)
     idx = np.empty(n_pk, dtype=np.int32)
     for p in range(n_pk):
@@ -99,9 +99,9 @@ def build_jk_i(cells, nx, ny, nz):
 
 @jit(nopython=True, parallel=True, cache=False)
 def copy_flat(dst, sr):
-    """并行复制。⚠️ **必须传 reshape(-1) 的一维视图**：
-    实测本机 numba 在**三维数组**上按 `.size` 开 `prange` 会崩
-    （`0xC0000005`）——一维则正常。这是本次多次崩溃的真根因。"""
+    """Parallel copy. ⚠️ **Must pass a 1-D `reshape(-1)` view**:
+    measured on this machine, numba opening a `prange` over `.size` on a **3-D array** crashes
+    (`0xC0000005`) —— 1-D works fine. This is the real root cause of the repeated crashes in this round."""
     for f in prange(sr.size):
         dst[f] = sr[f]
 
@@ -109,7 +109,7 @@ def copy_flat(dst, sr):
 @jit(nopython=True, cache=False)
 def sweep_jk_serial(jks, jstart, ilist, lamN, lamN1, src, coef,
                     om, A, B):
-    """外层 (j,k) 保序、内层 i 串行（正确性基准版）。"""
+    """Outer (j,k) order-preserving, inner i serial (correctness baseline)."""
     for p in range(jks.shape[0]):
         j = jks[p, 0]
         k = jks[p, 1]
@@ -131,12 +131,12 @@ def sweep_jk_serial(jks, jstart, ilist, lamN, lamN1, src, coef,
 
 @jit(nopython=True, parallel=True, cache=False)
 def sweep_par_i(jks, jstart, ilist, lamN, lamN1, src, coef, om, A, B):
-    """**新并行核**：外层 (j,k) 保序（k 内层、j 中层），**内层 i 用 prange**。
+    """**New parallel kernel**: outer (j,k) order-preserving (k inner, j middle), **inner i via prange**.
 
-    与原扫描等价性：
-      · k 方向：外层按 (j,k) 的 k 升序 ⇒ 与串行的 k 递推一致；
-      · j 方向：按 j 升序 ⇒ 与串行一致；
-      · i 方向：`prange` 块调度满足 `i-1` 依赖。
+    Equivalence with the original sweep:
+      · k direction: outer loop takes (j,k) in ascending k ⇒ matches the serial k recursion;
+      · j direction: ascending j ⇒ matches serial;
+      · i direction: `prange` block scheduling satisfies the `i-1` dependency.
     """
     for p in range(jks.shape[0]):
         j = jks[p, 0]
@@ -159,14 +159,14 @@ def sweep_par_i(jks, jstart, ilist, lamN, lamN1, src, coef, om, A, B):
 
 @jit(nopython=True, cache=False)
 def build_k_planes(cells, ny, nz):
-    """按 **k 平面** 分组：`ij[k]` = 该 k 平面上所有活跃 (i,j) 的扁平下标 `i*ny+j`。
+    """Group by **k plane**: `ij[k]` = flat index `i*ny+j` of every active (i,j) on that k plane.
 
-    ★ 为什么按 k 而不是按 (j,k)：
-      * k 方向是**最内层**递推 ⇒ 必须**按 k 升序**串行；
-      * 每个 k 平面活跃单元数**均匀且大** ⇒ 一次 `prange` 工作量足够，
-        **并行调度开销被摊薄**；
-      * 而按 (j,k) 分派时每片只有 ~328 个 i 单元（24 线程下严重碎片化，
-        服务器实测**更慢 0.55×**）。
+    ★ Why group by k rather than by (j,k):
+      * the k direction is the **innermost** recursion ⇒ it must be serial **in ascending k**;
+      * active cells per k plane are **uniform and numerous** ⇒ one `prange` has enough work,
+        **so parallel scheduling overhead is amortized**;
+      * dispatching by (j,k) leaves only ~328 i cells per slice (badly fragmented at 24 threads,
+        server measured **0.55× slower**).
     """
     hask = np.zeros(nz, dtype=np.int8)
     for t in range(cells.shape[0]):
@@ -192,11 +192,11 @@ def build_k_planes(cells, ny, nz):
 
 @jit(nopython=True, parallel=True, cache=False)
 def sweep_par_k(ij, kstart, lamN, lamN1, src, coef, om, A, B, ny, nz):
-    """**按 k 平面并行的新核**：外层 k 保序、内层 `prange` 覆盖该平面的 (i,j)。
+    """**New kernel parallel over k planes**: outer k order-preserving, inner `prange` covering (i,j) of that plane.
 
-    等价性依据：原扫描依赖 `k`（最内层）> `j`（中层）> `i`（最外层）；
-    本版**严格按 k 升序**处理平面 ⇒ k 递推正确；同一 k 平面内每个单元只写一次
-    ⇒ 无写冲突。
+    Equivalence basis: the original sweep depends on `k` (innermost) > `j` (middle) > `i` (outermost);
+    this version processes planes **strictly in ascending k** ⇒ the k recursion is correct; within one k plane
+    each cell is written exactly once ⇒ no write conflict.
     """
     for k in range(nz):
         for t in prange(kstart[k], kstart[k + 1]):
@@ -219,7 +219,7 @@ def sweep_par_k(ij, kstart, lamN, lamN1, src, coef, om, A, B, ny, nz):
 
 @jit(nopython=True, cache=False)
 def eps_seq(cells, lamN, lamN1):
-    """与串行核同一顺序的 eps（`cells` 按 i 升序）；此处按 cells 顺序求和。"""
+    """eps in the same order as the serial kernel (`cells` ascending in i); summed here in cells order."""
     sa = 0.0
     sv = 0.0
     for t in range(cells.shape[0]):
@@ -254,7 +254,7 @@ def main() -> int:
           f"（应 = 活跃单元数）；每平面均值 = "
           f"{ijk_ij.size / max(nk_used, 1):.0f}")
 
-    # ---- 串行 ----
+    # ---- serial ----
     s0 = np.zeros((nx, ny, nz))
     s1 = np.zeros((nx, ny, nz))
     t0 = time.perf_counter()
@@ -265,13 +265,13 @@ def main() -> int:
     print(f"\n① 串行核：{it_s} 轮，{t_s:.1f} s（{t_s/it_s*1000:.0f} ms/轮），"
           f"末 eps={np.asarray(ea)[it_s-1]:.3e}")
 
-    # ---- 新并行核（外层 k 保序 + 内层 prange 覆盖 (i,j)）----
+    # ---- new parallel kernel (outer k order-preserving + inner prange covering (i,j))----
     p0 = np.zeros((nx, ny, nz))
     p1 = np.zeros((nx, ny, nz))
     p0f, p1f = p0.reshape(-1), p1.reshape(-1)
     t0 = time.perf_counter()
     for n in range(int(a.iters)):
-        copy_flat(p0f, p1f)                  # ⚠️ 必须传一维视图
+        copy_flat(p0f, p1f)                  # ⚠️ must pass a 1-D view
         sweep_par_k(ijk_ij, kstart, p0, p1, src, coef, om, A, B, ny, nz)
         if n == 0:
             print(f"   首轮写入检查：lamN1 非零 = {int((p1 != 0).sum()):,}"

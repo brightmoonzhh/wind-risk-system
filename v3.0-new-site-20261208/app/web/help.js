@@ -1,23 +1,24 @@
 /* =========================================================================
- * 站点使用说明（2026-11-11）—— 覆盖层，懒加载
+ * Site usage guide (2026-11-11) — overlay, lazy-loaded
  *
- * 为什么单独一个文件：正文含公式与表格，约 28 KB，只有点开「使用说明」才需要；
- * 由 app.js 的 loadHelpAssets() 用 ASSET_V 拉取，版本号跟随 index.html 的 ?v=。
- * 顶栏结构与出图工作台一致（标题居中、关闭按钮在最右且红色）。
+ * Why a separate file: the body contains formulas and tables, about 28 KB, and is
+ * only needed when "Usage guide" is opened;
+ * app.js loadHelpAssets() fetches it via ASSET_V, version follows ?v= of index.html.
+ * Top bar structure matches the map workbench (centered title, close button far right and red).
  *
- * 文字口径（2026-11-11 用户两次要求）：
- *   · 要论文的**语言**：客观、连贯、讲因果，不口语化、不排比、不喊口号；
- *   · 不要论文的**格式**：不设题名块 / 摘要 / 关键词 / 参考文献——本站不是创新性工作；
- *   · 开头必须交代：站点基于 URock 插件，只做了代码与工程优化，未改底层计算逻辑。
- * 内容来源：《站点使用说明-计算逻辑与输入参数-2026-11-11.md》
- *   · 技术内容、数字、表格数据与该文档一致；「给前端的落地建议」未收录（写给开发者看）。
+ * Wording constraints (user requested twice on 2026-11-11):
+ *   · Keep the **language** of a paper: objective, coherent, causal; not colloquial, no parallelism, no slogans;
+ *   · Avoid the **format** of a paper: no title block / abstract / keywords / references — this site is not novel work;
+ *   · Opening must state: the site is built on the URock plugin, only code and engineering were optimized, the underlying computation logic was not changed.
+ * Source: site usage guide (calculation logic and input parameters), 2026-11-11
+ *   · Technical content, numbers and table data match that document; "front-end implementation suggestions" excluded (written for developers).
  * ========================================================================= */
 (function () {
   'use strict';
 
   const SUB = '计算方法与输入参数 · 2026-11-11';
 
-  /* ------------------------------------------------------------ 正文 */
+  /* ------------------------------------------------------------ Body */
   const DOC = `
 <p class="hlp-lead">本站点基于 URock 城市风场模拟插件搭建。站点对该插件的底层代码做了运行速度方面的优化，
 另承担服务封装、结果缓存与派生、坐标系对齐、三维渲染与出图等工程实现与呈现层的工作。
@@ -294,10 +295,10 @@ V ∝ h^(-0.496)，参考高度每翻一倍，同一输入的 1.5 m 风速降 29
 界面上的默认值若与本页不一致，以界面实际提交的参数为准。</p>
 `;
 
-  let el = null;          // 覆盖层根节点
+  let el = null;          // overlay root node
   let isOpen = false;
 
-  /* ------------------------------------------------------------ 目录 */
+  /* ------------------------------------------------------------ Table of contents */
   function buildToc() {
     const nav = el.querySelector('#hlp-toc-nav');
     nav.textContent = '';
@@ -305,7 +306,7 @@ V ∝ h^(-0.496)，参考高度每翻一倍，同一输入的 1.5 m 风速降 29
       if (!h.id) return;
       const a = document.createElement('a');
       a.href = '#' + h.id;
-      // 目录项 = 编号 + 标题：编号单独成列，保证 1 / 1.1 / 2.10 左对齐
+      // TOC item = number + title: the number gets its own column so 1 / 1.1 / 2.10 left-align
       const label = (h.dataset.toc || h.textContent).replace(/\u3000/g, ' ').trim();
       const m = label.match(/^(\d+(?:\.\d+)?)\s+(.*)$/);
       const num = document.createElement('span');
@@ -323,7 +324,7 @@ V ∝ h^(-0.496)，参考高度每翻一倍，同一输入的 1.5 m 风速降 29
     });
   }
 
-  /* 滚动时高亮当前章节（内容区滚动，不是整页滚动） */
+  /* Highlight the current section while scrolling (the content area scrolls, not the page) */
   function bindSpy() {
     const main = el.querySelector('#hlp-main');
     const toc = el.querySelector('.hlp-toc');
@@ -336,12 +337,12 @@ V ∝ h^(-0.496)，参考高度每翻一倍，同一输入的 1.5 m 风速降 29
       const line = main.getBoundingClientRect().top + 96;
       let cur = 0;
       heads.forEach((h, i) => { if (h.getBoundingClientRect().top <= line) cur = i; });
-      // 滚到底时强制选中最后一节：末尾标题到不了顶端，否则一直停在上一节
+      // Force-select the last section at the bottom: the final heading never reaches the top, otherwise the previous section stays selected
       if (main.scrollTop + main.clientHeight >= main.scrollHeight - 4) cur = links.length - 1;
       links.forEach((a, i) => a.classList.toggle('on', i === cur));
       const a = links[cur];
       if (!a) return;
-      // 目录自身跟随（.hlp-toc 是 position:relative，offsetTop 相对它）
+      // Keep the TOC itself in view (.hlp-toc is position:relative, offsetTop is relative to it)
       if (a.offsetTop < toc.scrollTop
           || a.offsetTop + a.offsetHeight > toc.scrollTop + toc.clientHeight) {
         toc.scrollTop = Math.max(0, a.offsetTop - toc.clientHeight / 2);
@@ -352,7 +353,7 @@ V ∝ h^(-0.496)，参考高度每翻一倍，同一输入的 1.5 m 风速降 29
     sync();
   }
 
-  /* ------------------------------------------------------------ 骨架 */
+  /* ------------------------------------------------------------ Skeleton */
   function buildUI() {
     if (el) return;
     const root = document.createElement('div');
@@ -383,7 +384,7 @@ V ∝ h^(-0.496)，参考高度每翻一倍，同一输入的 1.5 m 风速降 29
     bindSpy();
   }
 
-  /* ------------------------------------------------------------ 开关 */
+  /* ------------------------------------------------------------ Open / close */
   function open() {
     buildUI();
     isOpen = true;

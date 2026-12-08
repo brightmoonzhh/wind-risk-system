@@ -1,27 +1,28 @@
 /* =============================================================================
- * 渲染后端接口（P0）+ 回退与灰度（P4）
+ * Rendering backend interface (P0) + fallback and staged rollout (P4)
  *
- * 目的：把"画什么"和"用什么画"分开，让 Canvas 2D 与 WebGL 两个后端可以并存、
- * 可按 URL 参数 / 本地记忆 / 服务器默认 / 能力探测切换，出问题能一键退回。
+ * Goal: separate "what to draw" from "what draws it", so the Canvas 2D and WebGL backends
+ * can coexist, be switched by URL param / local memory / server default / capability probe,
+ * and be rolled back with one key when something breaks.
  *
- * 后端契约：
+ * Backend contract:
  *   kind                         'canvas2d' | 'webgl'
- *   frame(ctx, vp, rect, state)  画一帧；返回
+ *   frame(ctx, vp, rect, state)  draw one frame; returns
  *                               { cells, buildings, trees, ms:{wind,bld,tree}, tiles? }
- *   dispose()                   释放资源
- *   info()                      诊断信息
+ *   dispose()                    release resources
+ *   info()                       diagnostic info
  *
- * 选择优先级（P4）：
- *   1) ?renderer=canvas2d|webgl    URL 显式指定
- *   2) localStorage['lw.renderer'] 上次成功的选择（自检页可改）
- *   3) window.LW_RENDERER          服务器默认（可在 index.html 里注入）
- *   4) 自动：WebGL 硬件加速 → webgl；SwiftShader/不可用 → canvas2d
+ * Selection priority (P4):
+ *   1) ?renderer=canvas2d|webgl   explicitly set in the URL
+ *   2) localStorage['lw.renderer'] last successful choice (changeable on the self-test page)
+ *   3) window.LW_RENDERER          server default (can be injected in index.html)
+ *   4) auto: WebGL hardware acceleration → webgl; SwiftShader/unavailable → canvas2d
  *
- * 自动回退：
- *   · 探测不合格（无 WebGL / SwiftShader）→ canvas2d，并记下原因；
- *   · WebGL 后端初始化抛错 → canvas2d；
- *   · 运行时上下文丢失（webglcontextlost）→ 通知 map3d 切回 canvas2d，
- *     同时写入 localStorage，下次直接走 canvas2d。
+ * Automatic fallback:
+ *   · probe fails (no WebGL / SwiftShader) → canvas2d, with the reason recorded;
+ *   · WebGL backend throws during init → canvas2d;
+ *   · runtime context lost (webglcontextlost) → tell map3d to switch back to canvas2d,
+ *     and write localStorage so the next load goes straight to canvas2d.
  * ========================================================================== */
 (function () {
   'use strict';
@@ -45,7 +46,7 @@
     try {
       var v = localStorage.getItem(STORE);
       if (v === 'canvas2d' || v === 'webgl') return v;
-    } catch (e) { /* 隐私模式 */ }
+    } catch (e) { /* private mode */ }
     return null;
   }
 
@@ -66,7 +67,7 @@
     try { localStorage.setItem(STORE, kind); } catch (e) { /* ignore */ }
   }
 
-  /** 探测 WebGL 能力。software=true 表示落到了 SwiftShader（软件光栅，比 Canvas 2D 还慢）。 */
+  /** Probe WebGL capability. software=true means it fell back to SwiftShader (software rasterizer, even slower than Canvas 2D). */
   function probe() {
     var out = { webgl2: false, webgl1: false, renderer: '', software: false };
     try {
@@ -82,7 +83,7 @@
       out.software = /swiftshader|software|llvmpipe|mesa offscreen/i.test(out.renderer);
       var lose = gl.getExtension('WEBGL_lose_context');
       if (lose) lose.loseContext();
-    } catch (e) { /* 探测失败按不支持处理 */ }
+    } catch (e) { /* probe failure is treated as unsupported */ }
     return out;
   }
 
@@ -98,13 +99,13 @@
       res = { kind: 'canvas2d', cap: cap, why: 'explicit' };
     } else if (want === 'webgl') {
       if (!cap.webgl1) res = { kind: 'canvas2d', cap: cap, why: 'webgl-unsupported' };
-      // glforce=1：跳过"软件光栅"判断，用于在无 GPU 机器上做功能验证
+      // glforce=1: skip the "software rasterizer" check, used for functional verification on GPU-less machines
       else if (cap.software && !force) res = { kind: 'canvas2d', cap: cap, why: 'webgl-software' };
       else res = { kind: 'webgl', cap: cap, why: force ? 'explicit-forced' : 'explicit' };
     } else {
-      // 自动：**默认仍是 canvas2d**。要整体切到 WebGL，在 index.html 里加
-      //   <script>window.LW_RENDERER = 'webgl';</script>  或  <meta name="lw-renderer" content="webgl">
-      // 即可（P4 的灰度开关）。单机可用 ?renderer=webgl 或自检页 _gpu.html 体验。
+      // auto: **still canvas2d by default**. To switch everything to WebGL, add
+      //   <script>window.LW_RENDERER = 'webgl';</script>  or  <meta name="lw-renderer" content="webgl">
+      // in index.html (the P4 staged rollout switch). On a single machine use ?renderer=webgl or try the self-test page _gpu.html.
       if (cap.webgl1 && !cap.software && window.LW_AUTO_WEBGL === true) {
         res = { kind: 'webgl', cap: cap, why: 'auto-webgl' };
       } else {
@@ -116,13 +117,13 @@
     return res;
   }
 
-  /** 标记某个后端在本机不可用：下次直接走 canvas2d。 */
+  /** Mark a backend as unusable on this machine: next time go straight to canvas2d. */
   function fail(reason) {
     remember('canvas2d');
     console.warn('[renderer] 已记录本机回退 canvas2d：' + (reason || 'unknown'));
   }
 
-  /** Canvas 2D 后端：与改造前**逐帧等价**（同样的函数、同样的顺序）。 */
+  /** Canvas 2D backend: **frame-for-frame equivalent** to the pre-refactor version (same functions, same order). */
   function canvas2d(hooks) {
     return {
       kind: 'canvas2d',

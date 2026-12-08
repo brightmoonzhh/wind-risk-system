@@ -1,38 +1,43 @@
-"""给 URock 的 H2GIS 游标加一层：慢查询计时 + （可选）SQL 改写。
+"""Add a layer on top of URock's H2GIS cursor: slow-query timing + (optional) SQL rewriting.
 
-为什么用拦截，而不是改插件文件
-------------------------------
-H2GIS 的连接由第三方插件 `processing_umep/functions/URock/H2gisConnection.py`
-通过 `jaydebeapi.connect(...)` 创建，插件代码在用户的 QGIS profile 里：
-  · 改它不可移植、不好回滚，也会在插件升级时被覆盖；
-  · 而我们要处理的瓶颈恰好都发生在 `cursor.execute(sql)` 上。
-所以这里包装 `jaydebeapi.connect` 返回的对象：插件文件一个字节都不动，
-而计时与改写都在我们自己的仓库里（可移植、可开关、可回滚）。
+Why interception instead of editing the plugin files
+----------------------------------------------------
+The H2GIS connection is created by the third-party plugin
+`processing_umep/functions/URock/H2gisConnection.py` via `jaydebeapi.connect(...)`, and that
+plugin code lives in the user's QGIS profile:
+  · editing it is not portable and hard to roll back, and it gets overwritten on plugin upgrade;
+  · and the bottlenecks we need to deal with all happen in `cursor.execute(sql)`.
+So this wraps the object returned by `jaydebeapi.connect`: not a byte of the plugin files is
+touched, while timing and rewriting live in our own repository (portable, switchable, reversible).
 
-两件事
-------
-1. **慢查询计时**（默认开）：每条 SQL 计时，超过阈值就打印
-   `[SLOWSQL] 12345 ms  CREATE TABLE ...`，写进任务的日志尾部，
-   于是"到底哪条 SQL 在吃时间"是可观测的，而不是靠猜。
-2. **SQL 改写**（默认关，验证后再开）：把已知的病态写法（逐行相关子查询）
-   改写成等价的窗口函数写法。改写规则只在**命中特征串**时才生效，
-   没命中会打印告警 —— 避免"以为改了、其实没改"。
+Two things
+----------
+1. **Slow-query timing** (on by default): every SQL is timed, and above the threshold it prints
+   `[SLOWSQL] 12345 ms  CREATE TABLE ...` into the tail of the job log, so that "which SQL is
+   eating the time" is observable instead of guessed.
+2. **SQL rewriting** (off by default, enabled after validation): rewrites known pathological
+   forms (per-row correlated subqueries) into equivalent window-function forms. A rewrite rule
+   only takes effect when **its feature string matches**; a miss prints a warning —— avoiding
+   "believed it changed, but it did not".
 
-环境变量
---------
-LW_SQL_LOG_MS  慢查询打印阈值（毫秒，默认 3000；设 0 打印全部）
-LW_SQL_FIX     置 1 时启用"覆盖索引注入"（默认关；见下方 (A)）
-LW_SQL_DET     置 1 时启用**确定性修复**（默认关；见下方 (C)）
-LW_H2_CACHE_KB H2 页缓存大小（KB，默认 262144 = 256 MB；0 = 不动）
-LW_H2_LOG_OFF  置 1 时给临时库加 LOG=0（本机 H2 2.2.4 不支持，会自动回退）
-LW_H2_SORT_ROWS 内存中排序/结果集的最大行数（默认 5000000；0 = 不动）
+Environment variables
+---------------------
+LW_SQL_LOG_MS  slow-query print threshold (ms, default 3000; 0 prints everything)
+LW_SQL_FIX     set to 1 to enable "covering index injection" (off by default; see (A) below)
+LW_SQL_DET     set to 1 to enable **determinism fixes** (off by default; see (C) below)
+LW_H2_CACHE_KB H2 page cache size (KB, default 262144 = 256 MB; 0 = leave alone)
+LW_H2_LOG_OFF  set to 1 to add LOG=0 for temporary databases (unsupported on local H2 2.2.4, falls back automatically)
+LW_H2_SORT_ROWS max rows for in-memory sorts/result sets (default 5000000; 0 = leave alone)
 
-⚠️ 实测结论（务必先读）：
-  · 这条管线**本身不可复现** —— 用完全相同的参数重跑 150°，只有 65.2% 的格子
-    逐位相同，最大差 4.15 m/s；
-  · 而"加覆盖索引"那次的差异（65.2%、最大 3.78 m/s）与之**无法区分**；
-  · 所以按"有一点不一样就不用"的标准：**覆盖索引不能用**（无法证明逐位等价）。
-  要让它可用，必须先消除下面的不确定性，再重新做等价比对。
+⚠️ Measured conclusions (read these first):
+  · This pipeline is **not reproducible by itself** —— rerunning 150° with exactly the same
+    parameters leaves only 65.2% of cells bit-identical, max difference 4.15 m/s;
+  · and the difference in the "covering index" run (65.2%, max 3.78 m/s) is
+    **indistinguishable** from that;
+  · so by the "if it is not identical, do not use it" standard: **the covering index cannot
+    be used** (bit-equality cannot be proven).
+  To make it usable, the uncertainties below must first be eliminated, then the equivalence
+  comparison redone.
 """
 from __future__ import annotations
 
@@ -60,40 +65,44 @@ def _flat(sql, n: int = 160) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 两条可选干预手段
+# Two optional interventions
 #
-# (A) **索引注入**（推荐，安全）：命中目标 SQL 时，先给源表补一条**覆盖索引**
-#     (ID_POINT, ID_POINT_Z, HEIGHT, Y_WALL)，然后**原样执行原 SQL**。
-#     索引不改变 SQL 语义 ⇒ 结果与未打补丁完全一致，只是把"逐行相关子查询"
-#     变成一次索引定位 + 有序取首行。
+# (A) **Index injection** (recommended, safe): when the target SQL matches, first add a
+#     **covering index** (ID_POINT, ID_POINT_Z, HEIGHT, Y_WALL) to the source table, then
+#     **execute the original SQL as is**. An index does not change SQL semantics ⇒ results are
+#     identical to unpatched, it just turns the "per-row correlated subquery" into one index
+#     lookup + ordered first-row fetch.
 #
-# (B) **SQL 改写**（默认关闭，且当前版本不可用）：
-#     朴素地把相关子查询换成窗口函数会**改变语义** —— 外层 `DISTINCT(a.ID_POINT)`
-#     只保留每个 ID_POINT 一行，而窗口函数按 (ID_POINT, ID_POINT_Z) 返回多行，
-#     后续 RIGHT JOIN 的结果随之改变。要改写必须先搞清外层去重保留哪一行，
-#     否则就是"悄悄改结果"。因此不启用；启用前必须先做等价比对。
+# (B) **SQL rewriting** (off by default, and not usable in the current version):
+#     naively replacing the correlated subquery with a window function **changes semantics** ——
+#     the outer `DISTINCT(a.ID_POINT)` keeps only one row per ID_POINT, while the window
+#     function returns multiple rows per (ID_POINT, ID_POINT_Z), so the downstream RIGHT JOIN
+#     result changes accordingly. Any rewrite must first establish which row the outer dedup
+#     keeps, otherwise it is "silently changing results". Hence not enabled; equivalence
+#     comparison is mandatory before enabling.
 # ---------------------------------------------------------------------------
 _REWRITES: list[tuple[re.Pattern, str, str]] = []
 _FUNC_REWRITES: list[tuple] = []
 _PRE_STATEMENTS: list[tuple[re.Pattern, str]] = []
 _disabled: set[str] = set()
 
-# 目标 SQL 的特征（插件此处执行的是 .format() 之后的真实 SQL，标识符是具体的）
+# Features of the target SQL (the plugin executes the real SQL after .format(), identifiers are concrete)
 _TARGET_RX = re.compile(
     r"CREATE\s+TABLE\s+(?P<out>[\w.\"]+)\s+AS\s+SELECT\s+DISTINCT\s*\(\s*a\.(?P<idp>\w+)\s*\)"
     r".{0,600}?FROM\s+(?P<tbl>[\w.\"]+)\s+AS\s+a\s*;?",
     re.S | re.I)
-# 相关子查询的 WHERE 等值对（a.X = b.X）与 ORDER BY 列（b.Y）
+# equality pairs in the correlated subquery's WHERE (a.X = b.X) and ORDER BY columns (b.Y)
 _EQ_RX = re.compile(r"\ba\.(\w+)\s*=\s*b\.(\w+)", re.I)
 _ORDER_RX = re.compile(r"ORDER\s+BY\s*\(([^)]*)\)", re.I)
 _COL_RX = re.compile(r"\bb\.(\w+)", re.I)
 
 
 def _index_columns(sql: str) -> list[str]:
-    """从目标 SQL 自身推导索引列：先 WHERE 的等值键，再 ORDER BY 的排序列。
+    """Derive index columns from the target SQL itself: first the WHERE equality keys, then
+    the ORDER BY sort columns.
 
-    不写死列名（不同版本/不同表里可能是 ID_Z / ID_POINT_Z、HEIGHT / HEIGHT_ROO），
-    而是从 SQL 里读出来，这样插件升级也不会失配。
+    Column names are not hardcoded (they may be ID_Z / ID_POINT_Z, HEIGHT / HEIGHT_ROO across
+    versions/tables) but read out of the SQL, so a plugin upgrade does not break the match.
     """
     cols: list[str] = []
     for m in _EQ_RX.finditer(sql):
@@ -109,18 +118,20 @@ def _index_columns(sql: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# (C) 确定性修复
+# (C) Determinism fixes
 #
-# 实测：同参数重跑 150°，只有 65.2% 的格子逐位相同、最大差 4.15 m/s。
-# 三处不确定性（插件 InitWindField.py）：
+# Measured: rerunning 150° with the same parameters leaves only 65.2% of cells bit-identical,
+# max difference 4.15 m/s.
+# Three sources of nondeterminism (in the plugin's InitWindField.py):
 #   ① `CAST((row_number() over()) as Integer) AS ID_3D_POINT`
-#      —— 窗口函数没有 ORDER BY，3D 点编号取决于扫描/执行顺序；
+#      —— the window function has no ORDER BY, so 3D point numbering depends on scan/execution order;
 #   ② `ORDER BY (HEIGHT_ROO, Y_WALL) DESC LIMIT 1`
-#      —— 并列时取哪一行未定义（并列行可能带不同 U/V/W）；
-#   ③ 求解器迭代停止判据随① ②引起的输入微变而早停/晚停一轮。
-# 修好 ① ② ③ 自然消失。两条改写都**只增加排序键、不改变选取逻辑**，
-# 目的是让"取哪一行"由数据唯一决定：排序键覆盖所有被选出的数据列后，
-# 并列行内容完全相同，取谁都不影响结果内容。
+#      —— which row is taken on a tie is undefined (tied rows may carry different U/V/W);
+#   ③ the solver's iteration stop criterion stops one round early/late as ① ② perturb the input.
+# Fix ① ② and ③ disappears by itself. Both rewrites **only add sort keys and do not change the
+# selection logic**, the aim being to make "which row is taken" uniquely determined by the data:
+# once the sort keys cover every selected data column, tied rows have identical content, so
+# taking either does not affect the result content.
 # ---------------------------------------------------------------------------
 _RN_BRANCH_RX = re.compile(
     r"CAST\(\(\s*row_number\(\)\s*over\s*\(\s*\)\s*\)\s+as\s+Integer\)\s+AS\s+(?P<id3d>\w+)\s*,\s*"
@@ -130,7 +141,7 @@ _BARE_COL_RX = re.compile(r"^(?:\w+\.)?(\w+)(?:\s+AS\s+\w+)?$", re.I)
 
 
 def _det_row_number(sql: str):
-    """① 给 row_number() over() 补 ORDER BY（排序键=该分支选出的全部数据列）。"""
+    """① Add ORDER BY to row_number() over() (sort keys = all data columns selected in that branch)."""
     hits = {"n": 0}
 
     def repl(m):
@@ -154,14 +165,14 @@ def _det_row_number(sql: str):
 
 
 def _det_sub_order(sql: str):
-    """② 给"取最近上游点"的相关子查询补并列次序键（U/V/W）。"""
+    """② Add tie-break keys (U/V/W) to the "nearest upstream point" correlated subquery."""
     if not _TARGET_RX.search(sql):
         return sql, 0
     return _SUB_ORDER_RX.subn(lambda m: f"{m.group(1)}, b.U, b.V, b.W{m.group(2)}", sql)
 
 
 def add_rewrite(pattern: str, replacement: str, label: str) -> None:
-    """注册 SQL 改写（默认不启用；启用前必须做等价比对）。"""
+    """Register an SQL rewrite (not enabled by default; equivalence comparison is mandatory before enabling)."""
     try:
         _REWRITES.append((re.compile(pattern, re.S | re.I), replacement, label))
     except re.error as exc:
@@ -169,12 +180,12 @@ def add_rewrite(pattern: str, replacement: str, label: str) -> None:
 
 
 def add_func_rewrite(fn, label: str) -> None:
-    """注册函数式改写：fn(sql) -> (new_sql, hits)。"""
+    """Register a functional rewrite: fn(sql) -> (new_sql, hits)."""
     _FUNC_REWRITES.append((fn, label))
 
 
 def _disable(labels: list[str]) -> None:
-    """停用指定改写（执行失败时用，避免整条计算挂掉）。"""
+    """Disable the given rewrites (used on execution failure, so the whole calculation does not die)."""
     global _REWRITES, _FUNC_REWRITES
     _REWRITES = [r for r in _REWRITES if r[2] not in labels]
     _FUNC_REWRITES = [r for r in _FUNC_REWRITES if r[1] not in labels]
@@ -184,7 +195,7 @@ def _disable(labels: list[str]) -> None:
 
 
 def _pre_for(sql: str) -> list[str]:
-    """返回在执行该 SQL 之前需要先跑的语句（覆盖索引）。"""
+    """Return the statements that must run before this SQL (covering index)."""
     if not _FIX_ON:
         return []
     for rx, label in _PRE_STATEMENTS:
@@ -214,10 +225,12 @@ def _install_rewrites() -> None:
 
 
 def _apply(sql: str):
-    """返回 (改写后的 SQL, 命中的规则名列表)。
+    """Return (rewritten SQL, list of matched rule names).
 
-    两套机制互相独立：确定性修复看 LW_SQL_DET，索引注入看 LW_SQL_FIX。
-    命中的规则名会被调用方用来做"执行失败就回退原文"的保护。
+    The two mechanisms are independent: determinism fixes are governed by LW_SQL_DET, index
+    injection by LW_SQL_FIX.
+    The caller uses the matched rule names to protect "on execution failure, fall back to the
+    original text".
     """
     out = sql
     fired: list[str] = []
@@ -244,12 +257,14 @@ def _apply(sql: str):
 
 
 def _tune_url(url):
-    """给 H2 的 JDBC URL 加调优参数（不改任何语义，只影响缓存/日志/排序内存）。
+    """Add tuning parameters to H2's JDBC URL (no semantics change, only cache/log/sort memory).
 
-    动机（实测）：全区 210° 卡在 `CREATE INDEX ... ON TEMPO_3D_ALL_TEMPO_PRIORITIES`
-    上超过 3 分钟不返回（同类索引在其它表上只要 12–32 秒），而这张表是所有尾流区
-    3D 点表的 UNION ALL，行数随建筑数增长。H2 的默认页缓存与"内存中排序行数上限"
-    都很小，超大表建索引会频繁落盘。
+    Motivation (measured): the whole region at 210° hung on
+    `CREATE INDEX ... ON TEMPO_3D_ALL_TEMPO_PRIORITIES` for over 3 minutes without returning
+    (comparable indexes on other tables take only 12–32 s), and that table is the UNION ALL of
+    all wake-zone 3D point tables, so its row count grows with the building count. H2's default
+    page cache and "max rows sorted in memory" are both small, so building an index on a huge
+    table keeps hitting disk.
     """
     if not isinstance(url, str) or not url.lower().startswith("jdbc:h2:"):
         return url, []
@@ -266,7 +281,7 @@ def _tune_url(url):
 
 
 def _post_connect_sets() -> list[str]:
-    """连接后执行的调优语句（不存在就报错跳过，绝不影响计算）。"""
+    """Tuning statements executed after connect (missing ones are skipped with an error, never affecting the calculation)."""
     out = []
     if _SORT_ROWS:
         out.append(f"SET MAX_MEMORY_ROWS {_SORT_ROWS}")
@@ -284,7 +299,7 @@ def _record(sql: str, ms: float) -> None:
 
 
 class _CursorProxy:
-    """只包 execute/executemany，其余原样委托。"""
+    """Wrap only execute/executemany; everything else is delegated as is."""
 
     __slots__ = ("_c",)
 
@@ -298,13 +313,13 @@ class _CursorProxy:
         s, fired = _apply(sql)
         if fired:
             print(f"[sqlguard] ✎ 改写命中 {fired}：{_flat(s, 160)}", flush=True)
-        # ★ 大语句先打印"开始"，再执行：否则一条卡住几十分钟的 SQL
-        #   要等它结束才出现在日志里，探针就失去了意义。
+        # ★ print "start" before executing a big statement: otherwise an SQL stuck for tens of
+        #   minutes only shows up in the log after it finishes, and the probe loses its point.
         big = _TARGET_RX.search(s) is not None or (
             len(s) > 300 and "CREATE TABLE" in s.upper())
         if big:
             print(f"[sqlguard] ▶ 开始执行大型语句：{_flat(s, 200)}", flush=True)
-        # 需要时先补覆盖索引（只在命中目标 SQL 时发生一次）
+        # add the covering index first when needed (happens only once, on a target SQL match)
         for pre in _pre_for(s):
             try:
                 t0 = time.perf_counter()
@@ -318,7 +333,7 @@ class _CursorProxy:
         try:
             r = self._c.execute(s, *a, **k)
         except Exception:
-            # ★ 改写导致执行失败 → 回退原文并停用规则。绝不因为改写让计算挂掉。
+            # ★ a rewrite caused the failure → fall back to the original text and disable the rule. Never let a rewrite kill the calculation.
             if not fired:
                 raise
             print(f"[sqlguard] ⚠️ 改写后执行失败，回退原文并停用：{fired}", flush=True)
@@ -355,7 +370,7 @@ class _ConnProxy:
 
 
 def install() -> bool:
-    """在 runner 进程里包一层 jaydebeapi；重复调用安全。"""
+    """Wrap jaydebeapi inside the runner process; safe to call repeatedly."""
     global _installed
     if _installed:
         return True
@@ -375,7 +390,7 @@ def install() -> bool:
         args = list(a)
         orig_url = None
         added: list[str] = []
-        # 第 2 个位置参数是 JDBC URL（jaydebeapi.connect(driver, url, ...)）
+        # the 2nd positional argument is the JDBC URL (jaydebeapi.connect(driver, url, ...))
         if len(args) >= 2:
             orig_url = args[1]
             url, added = _tune_url(args[1])
@@ -391,7 +406,7 @@ def install() -> bool:
         try:
             conn = orig_connect(*args, **k)
         except Exception as exc:                                  # noqa: BLE001
-            # ★ 调优参数若被 H2 拒绝，必须能退回原样连接，否则整个计算会挂掉
+            # ★ if H2 rejects the tuning parameters, it must fall back to the plain connection, otherwise the whole calculation dies
             if not added or orig_url is None:
                 raise
             print(f"[sqlguard] ⚠️ 带调优参数连接失败（{str(exc)[:120]}），"
@@ -426,7 +441,7 @@ def install() -> bool:
 
 
 def summary(top: int = 15) -> None:
-    """在任务结束时打印最慢的若干条 SQL，便于事后归档。"""
+    """Print the slowest few SQL statements at the end of the job, for later archiving."""
     with _lock:
         rows = sorted(_slow, reverse=True)[:top]
     if not rows:

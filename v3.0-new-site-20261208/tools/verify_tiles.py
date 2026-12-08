@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""P1 验收：校验 .lwgeo 文件与 manifest。
+"""P1 acceptance: validate .lwgeo files and the manifest.
 
-检查项：
-  1) 文件头合法（magic/ver/nVert/nIdx/lodN）
-  2) 索引全部 < nVert；LOD 索引前缀单调（L0 >= L1 >= L2，且 nBuildings 单调不增）
-  3) 解码顶点的经纬度包围盒 == 文件头 bbox（量化误差 <= 0.2 m）
-  4) manifest 与 stats 汇总一致；抽 20 栋楼核对"质心落在所属瓦片 bbox 内"
+Checks:
+  1) Header is valid (magic/ver/nVert/nIdx/lodN)
+  2) All indices < nVert; LOD index prefix is monotonic (L0 >= L1 >= L2, and nBuildings is non-increasing)
+  3) Decoded vertex lon/lat bbox == header bbox (quantization error <= 0.2 m)
+  4) manifest agrees with the stats summary; sample 20 buildings and check "centroid falls inside its tile bbox"
 """
 
 import json
@@ -65,7 +65,7 @@ def main():
           % (stats["files"], stats["bytes"] / 1048576.0, stats["nvert"],
              stats["lod"], stats["elapsed_s"]))
 
-    # 抽样：按字节数取最大/中位/最小的几块，覆盖不同规模
+    # Sampling: take the largest/median/smallest tiles by byte size to cover different scales
     order = sorted(tiles, key=lambda t: t["bytes"])
     sample = [order[0], order[len(order) // 2], order[-1], order[-2], order[3]]
     bad = 0
@@ -80,7 +80,7 @@ def main():
         nn = [x[1] for x in d["lods"]]
         assert nn[0] >= nn[1] >= nn[2], "LOD 索引前缀不单调: %s" % nn
         assert nb[0] >= nb[1] >= nb[2], "LOD 建筑数不单调: %s" % nb
-        # 顶点地理包围盒 vs 文件头
+        # vertex geographic bbox vs file header
         lons = [merc_to_lon(v[0] + d["ox"]) for v in d["verts"]]
         lats = [merc_to_lat(v[1] + d["oy"]) for v in d["verts"]]
         bb = d["bbox"]
@@ -94,10 +94,10 @@ def main():
         print("  tile z%s/%s/%s  nv=%-6d ni=%-7d lod(nb,ni)=%s  bbox_err=%.2f m"
               % (manifest["zoom"], t["x"], t["y"], nv, ni,
                  [(a, b) for a, b in d["lods"]], err))
-        if err > 0.5:            # 量化 0.1 m + 取整，容差 0.5 m
+        if err > 0.5:            # 0.1 m quantization + rounding, 0.5 m tolerance
             bad += 1
 
-    # 汇总一致性
+    # summary consistency
     tot_bytes = sum(t["bytes"] for t in tiles)
     tot_vert = sum(t["nvert"] for t in tiles)
     assert len(tiles) == stats["files"], "文件数不一致"
@@ -105,7 +105,7 @@ def main():
     assert tot_vert == stats["nvert"], "顶点数不一致"
     print("汇总一致: tiles=%d bytes=%d nvert=%d" % (len(tiles), tot_bytes, tot_vert))
 
-    # 质心落在瓦片 bbox 内（抽 20 栋）
+    # centroid inside the tile bbox (sample of 20 buildings)
     src = json.loads(Path(manifest["source"]).read_text(encoding="utf-8"))
     z = manifest["zoom"]
     by_tile = {(t["x"], t["y"]): t for t in tiles}

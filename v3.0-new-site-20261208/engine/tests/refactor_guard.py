@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
-"""【R1 · 验收闸门 A】本机 4 m 一键守卫。
+"""【R1 · Acceptance gate A】One-command guard for the local 4 m run.
 
-做两件事，一条命令：
-  1. 跑 4 m 全流程（`halo_run.py`，与本机历史基准同参数）；
-  2. 把 14 个产物与 `runs/r4_DEFAULT` 逐字节比对（T1 闸门）。
+Two things, one command:
+  1. Run the full 4 m pipeline (`halo_run.py`, same parameters as the local historical baseline);
+  2. Compare the 14 artifacts byte by byte against `runs/r4_DEFAULT` (gate T1).
 
-用法：
-  python refactor_guard.py                      # 默认：跑一次 + 比对
-  python refactor_guard.py --no-run             # 只比对现有 runs/r4_guard
-  python refactor_guard.py --out runs/r4_xxx    # 指定输出目录
-  python refactor_guard.py --tag 改动说明        # 只影响日志抬头
+Usage:
+  python refactor_guard.py                      # default: run once + compare
+  python refactor_guard.py --no-run             # compare existing runs/r4_guard only
+  python refactor_guard.py --out runs/r4_xxx    # specify the output directory
+  python refactor_guard.py --tag change-note    # only affects the log header
 
-退出码：0 = 14/14 全过；1 = 有差异（打印哪几个）。
+Exit code: 0 = 14/14 all pass; 1 = differences found (prints which ones).
 """
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# 本机基准（14 个产物齐全的 4 m 运行）
+# Local baseline (4 m run with all 14 artifacts present)
 BASE = HERE / "runs" / "r4_DEFAULT"
-# 4 m 基准用的输入与参数（与历史运行完全一致，别改）
+# Inputs and parameters used by the 4 m baseline (identical to historical runs, do not change)
 BUILDINGS = HERE / "runs" / "pilot_1km_r4" / "config" / "domain_buildings.fgb"
 RUN_ARGS = ["--res", "4", "--dz", "3", "--cap", "60", "--dir", "330",
             "--speed", "10", "--zout", "1.5", "--max-iter", "500",
@@ -123,7 +123,7 @@ def main() -> int:
         for rel in bad:
             print("     - %s" % rel)
 
-    # 附带：把本轮 4 m 的关键阶段耗时抓出来（便于对比，不影响判定）
+    # Bonus: extract the key stage timings of this 4 m run (for comparison only, does not affect the verdict)
     if log_path.exists():
         marks = []
         for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines():

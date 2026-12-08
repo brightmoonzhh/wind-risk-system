@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把一块 .lwgeo 瓦片按俯视投影画成 PNG，用于肉眼校对几何方向/原点。"""
+"""Render one .lwgeo tile as a top-down PNG for eyeballing geometry orientation and origin."""
 import struct
 import sys
 from pathlib import Path
@@ -45,11 +45,11 @@ def main():
     scale = (S - 40) / span
 
     def px(x, y):
-        return (20 + (x - minx) * scale, S - 20 - (y - miny) * scale)   # 北在上
+        return (20 + (x - minx) * scale, S - 20 - (y - miny) * scale)   # north up
 
     img = Image.new("RGB", (S, S), (16, 18, 22))
     dr = ImageDraw.Draw(img)
-    # 先画墙（深色），再画顶（亮色），近似俯视
+    # draw walls first (dark), then roofs (bright), approximating a top-down view
     tris = [idx[i:i + 3] for i in range(0, nidx, 3)]
     for tri in tris:
         pts = []
@@ -59,7 +59,7 @@ def main():
             pts.append(px(v[0], v[1]))
             zs.append(v[2])
         col = verts[tri[0]][3:6]
-        # 顶部三角形（三点同高）画亮色
+        # roof triangles (all three vertices at the same height) get the bright color
         if max(zs) - min(zs) < 0.01 and zs[0] > 1.0:
             c = (min(255, int(col[0] * 1.1 + 16)), min(255, int(col[1] * 1.1 + 16)),
                  min(255, int(col[2] * 1.1 + 16)))

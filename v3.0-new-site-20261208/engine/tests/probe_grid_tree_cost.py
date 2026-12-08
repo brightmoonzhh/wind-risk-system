@@ -1,22 +1,22 @@
 # -*- coding: utf-8 -*-
-"""复现并拆解 `[AJ探针] 网格(读+转换+建树)=73.91 s`（15 m 服务器）。
+"""Reproduce and break down `[AJ探针] 网格(读+转换+建树)=73.91 s` (15 m server).
 
-背景
-----
-W8 逐语句打点发现：7 次空间连接里**第一次**（DISPLACEMENT）付了 **73.91 s**
-的"网格(读+转换+建树)"，后面 6 次都是 0.00 s（缓存命中）。而日志同时证明
-`网格几何**取自内存**（createGrid 直传 591744 点，0 次 DB 读）`——
-也就是说这 73.91 s 只可能是下面三行：
+Background
+----------
+W8 statement-level instrumentation found: of the 7 spatial joins, the **first** one (DISPLACEMENT) paid **73.91 s**
+for "grid (read + convert + build tree)", while the following 6 were all 0.00 s (cache hit). The log also proves
+`grid geometry **comes from memory** (createGrid passes 591744 points directly, 0 DB reads)` —
+in other words these 73.91 s can only be the following three lines:
 
     _geoms = np.asarray(shapely.points(gx[None,:], gy[:,None]), dtype=object).reshape(-1)
     bidx   = list(range(len(_geoms)))
     btree  = STRtree(_geoms)
 
-而 `bench_strtree_points.py` 在 591,744 点上标定过 **0.23 s**（本机）。
-本探针在**服务器上、用同一份坐标**逐步计时，判定这 74 s 是真实成本还是异常。
+Yet `bench_strtree_points.py` calibrated **0.23 s** on 591,744 points (local machine).
+This probe times each step **on the server, with the same coordinates**, to decide whether the 74 s is real cost or an anomaly.
 
-只读：只从 `runs/v15_cidx_off/grid_meta.json` 取原点/网格/尺寸，不连 H2、不写文件。
-用法：`venv/bin/python -X utf8 probe_grid_tree_cost.py`
+Read-only: takes origin/grid/size only from `runs/v15_cidx_off/grid_meta.json`, no H2 connection, no file writes.
+Usage: `venv/bin/python -X utf8 probe_grid_tree_cost.py`
 """
 import json
 import time
@@ -56,7 +56,7 @@ print(f"[probe] nx={nx} ny={ny} 点数={nx*ny:,} mesh={mesh} 原点=({ox},{oy})"
 gx = np.array([ox + c * mesh for c in range(nx)], dtype=np.float64)
 gy = np.array([oy + r * mesh for r in range(ny)], dtype=np.float64)
 
-# 预热：排除 import / GEOS 首次分配
+# Warm-up: exclude import / first GEOS allocation
 _ = shp_points(np.array([0.0, 1.0]), np.array([0.0, 1.0]))
 _ = STRtree(np.array([shapely.Point(0, 0), shapely.Point(1, 1)], dtype=object))
 

@@ -1,26 +1,31 @@
-﻿"""由参考风速档派生任意风速档 —— URock 风场对参考风速严格线性（`DEV_GUIDE` §5.4）。
+"""Derive an arbitrary wind-speed tier from a reference-speed tier — the URock wind field is strictly linear in reference wind speed (`DEV_GUIDE` §5.4).
 
-为什么可以这么做
-----------------
-URock 的初始风场是按**参考风速**线性铺进去的（插件源码里就是
-``speedAtCanopyHeight = V_ref × log(...)``），求解器做的是质量守恒迭代，
-对参考风速没有非线性项。实测（2 m/s vs 10 m/s，逐格比值）：
+Why this works
+--------------
+URock's initial wind field is laid down linearly in **reference wind speed**
+(in the plugin source it is exactly ``speedAtCanopyHeight = V_ref × log(...)``);
+the solver performs a mass-conservation iteration with no nonlinear term in
+the reference wind speed. Measured (2 m/s vs 10 m/s, per-cell ratio):
 
-* 比值均值 **0.20001**（期望 0.2），CV **1.62%**，最小二乘斜率 **0.9997**，
-  截距 0.00021 m/s，空间分块 CV 0.03% —— **线性精确成立**。
+* Mean ratio **0.20001** (expected 0.2), CV **1.62%**, least-squares slope
+  **0.9997**, intercept 0.00021 m/s, spatial-block CV 0.03% — **linearity holds exactly**.
 
-因此库里每个风向只存一份 10 m/s 的参考档，其它风速用本模块缩放派生：
-几秒钟出结果，不必再跑 30 分钟的 URock。
+So the library stores only one 10 m/s reference tier per wind direction; other
+speeds are derived by scaling in this module: results in seconds instead of
+another 30-minute URock run.
 
-怎么派生
---------
-1. 把参考档的 ``z1_5/urock_outputHWS.tif`` 逐像元乘 ``speed / ref_speed``
-   （nodata 哨兵 3.4e38 与非有限值原样保留）；
-2. 用**生产代码** ``gdal_ops.export_cell_grid`` 从缩放后的栅格重新导出前端产物
-   （``viz/grid.grd`` + 元信息 + 统计，建筑掩膜、缺隙填补、阵风因子口径完全一致）。
+How to derive
+-------------
+1. Multiply the reference tier's ``z1_5/urock_outputHWS.tif`` per pixel by
+   ``speed / ref_speed`` (the nodata sentinel 3.4e38 and non-finite values are
+   kept as-is);
+2. Re-export the frontend artifacts from the scaled raster with the **production
+   code** ``gdal_ops.export_cell_grid`` (``viz/grid.grd`` + metadata + stats;
+   building mask, gap filling and gust-factor conventions are exactly the same).
 
-这样所有既有接口（``/grid``、``/gridmeta``、``/legend``、``/meta``、``/gridpng``、
-``/sample`` …）与前端渲染逻辑都不需要改一行 —— 派生档的产物在物理上就是缩放好的。
+Thus all existing endpoints (``/grid``, ``/gridmeta``, ``/legend``, ``/meta``,
+``/gridpng``, ``/sample`` …) and the frontend rendering logic need no changes at
+all — the derived tier's artifacts are physically already scaled.
 """
 
 from __future__ import annotations
@@ -39,18 +44,18 @@ if str(_SERVER_DIR) not in sys.path:
 import gdal_ops                                              # noqa: E402
 from osgeo import gdal                                       # noqa: E402
 try:
-    from .gdal_np import read_band, write_band   # 无 _gdal_array 兼容（S4）
+    from .gdal_np import read_band, write_band   # works without _gdal_array (S4)
 except ImportError:
     from gdal_np import read_band, write_band
 
 gdal.UseExceptions()
 
-#: 与插件/生产管线一致的 nodata（float32 极大值）
+#: nodata consistent with the plugin/production pipeline (float32 maximum value)
 FLT_MAX = 3.4028234663852886e+38
 
 
 def scale_hws_tif(ref_hws_tif: Path, dst_tif: Path, scale: float) -> dict:
-    """把参考档的 HWS 栅格逐像元乘 ``scale``，写成同网格同投影的新 GeoTIFF。"""
+    """Multiply the reference tier's HWS raster per pixel by ``scale`` and write a new GeoTIFF on the same grid and projection."""
     src = gdal.Open(str(ref_hws_tif))
     if src is None:
         raise RuntimeError(f"打不开参考档栅格：{ref_hws_tif}")
@@ -88,11 +93,12 @@ def scale_hws_tif(ref_hws_tif: Path, dst_tif: Path, scale: float) -> dict:
 def derive_scaled_run(ref_hws_tif: Path, out_dir: Path, speed: float,
                       ref_speed: float, buildings_fgb: Path,
                       gust_factor: float = 1.5) -> dict:
-    """在 ``out_dir`` 里生成一份"风速 = speed"的档位产物。
+    """Generate a tier of artifacts with 'wind speed = speed' in ``out_dir``.
 
-    返回 ``{"scale", "elapsed_s", "artifacts", "record"}``；``artifacts`` 的字段与
-    真实 URock 任务的 ``result["artifacts"]`` 保持同构（hws_tif / grid_grd /
-    grid_meta / grid_stats / z_dir …），前端与接口无需区分两者。
+    Returns ``{"scale", "elapsed_s", "artifacts", "record"}``; the ``artifacts``
+    fields stay isomorphic to a real URock job's ``result["artifacts"]`` (hws_tif /
+    grid_grd / grid_meta / grid_stats / z_dir …), so the frontend and the
+    endpoints need not tell the two apart.
     """
     t0 = time.time()
     ref_speed = float(ref_speed)

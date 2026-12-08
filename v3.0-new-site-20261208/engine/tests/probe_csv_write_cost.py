@@ -1,20 +1,20 @@
 # -*- coding: utf-8 -*-
-"""复现 `_build_initial_wind_csv_inmemory` 里写 CSV 那一段的 63.5 s。
+"""Reproduce the 63.5 s of the CSV-writing section inside `_build_initial_wind_csv_inmemory`.
 
-已知（15 m 服务器实测）：
-  · 整个 `_build_initial_wind_csv_inmemory` = **63.5~65.6 s**；
-  · 换成"拼整行 + writelines"只省 **2 s** ⇒ **不是 `np.savetxt` 的锅**。
+Known (measured on the 15 m server):
+  · the whole `_build_initial_wind_csv_inmemory` = **63.5~65.6 s**;
+  · switching to "build whole lines + writelines" saves only **2 s** ⇒ **not the fault of `np.savetxt`**.
 
-本探针用**同规模合成数据**（381,419 行 × 7 列，与 15 m 实测量级一致）逐步计时，
-定位到底是"格式化"还是"拼矩阵"还是"写盘"：
+This probe uses **synthetic data of the same scale** (381,419 rows × 7 cols, matching the 15 m magnitude)
+and times each step to pin down whether it is "formatting", "assembling the matrix", or "writing to disk":
 
   A1 `np.char.mod("%.17g", col)` × 7
-  A2 `np.char.add` 加引号 × 7
-  A3 `np.column_stack` 拼 7 列 object
+  A2 `np.char.add` to add quotes × 7
+  A3 `np.column_stack` to assemble 7 object columns
   A4 `np.savetxt(fmt="%s")`
-  B  pandas `to_csv(float_format="%.17g", quoting=QUOTE_ALL)`（候选替代）
+  B  pandas `to_csv(float_format="%.17g", quoting=QUOTE_ALL)` (candidate replacement)
 
-只读/只写临时文件（写到 /tmp），不碰工程目录。
+Reads/writes temp files only (written to /tmp); does not touch the project directory.
 """
 import os
 import time
@@ -28,7 +28,7 @@ rng = np.random.default_rng(0)
 data = {}
 for c in COLS:
     a = rng.standard_normal(N) * 10.0
-    a[rng.random(N) < 0.002] = np.nan          # 约 0.2% 空字段（与实测同量级）
+    a[rng.random(N) < 0.002] = np.nan          # about 0.2% empty fields (same magnitude as measured)
     data[c] = a
 
 

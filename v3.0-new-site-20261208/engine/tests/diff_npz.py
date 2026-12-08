@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""比对两次 15 m 运行的 3D 风场（HWS = hypot(u,v)），只读 npz。
+"""Compare the 3D wind field (HWS = hypot(u,v)) of two 15 m runs, npz read-only.
 
-用法：python diff_npz.py <ref_run_dir> <new_run_dir>
-输出：max|ΔHWS|、>0.01 格数、非零数、最大差格 ijk。
+Usage: python diff_npz.py <ref_run_dir> <new_run_dir>
+Output: max|ΔHWS|, count of cells >0.01, non-zero count, max-diff cell ijk.
 """
 import sys
 import numpy as np

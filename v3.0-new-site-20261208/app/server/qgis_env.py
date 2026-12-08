@@ -1,22 +1,22 @@
-"""QGIS 运行环境自检与自动修复。
+"""QGIS runtime environment self-check and auto-repair.
 
-为什么需要这个模块
-------------------
-实测踩到的坑：直接调用 QGIS 自带的 ``python.exe`` 运行 PyQGIS 脚本会失败：
+Why this module is needed
+-------------------------
+Measured pitfall: directly calling QGIS's bundled ``python.exe`` to run a PyQGIS script fails:
 
     ImportError: DLL load failed while importing QtCore: 找不到指定的模块。
 
-原因是 QGIS 的 Qt 运行时**不**在 PyQt6 包的默认搜索路径下。QGIS 自己提供的
-标准启动器 ``<QGIS>/bin/python-qgis.bat``（Windows）会先设置好一串环境变量：
+Cause: QGIS's Qt runtime is **not** on PyQt6's default search path. QGIS's own
+standard launcher ``<QGIS>/bin/python-qgis.bat`` (Windows) sets a bunch of env vars first:
 
     PATH            += %OSGEO4W_ROOT%\\apps\\qgis\\bin
     QGIS_PREFIX_PATH = %OSGEO4W_ROOT%/apps/qgis
     QT_PLUGIN_PATH   = %OSGEO4W_ROOT%\\apps\\qgis\\qtplugins;%OSGEO4W_ROOT%\\apps\\qt6\\plugins
     PYTHONPATH      += %OSGEO4W_ROOT%\\apps\\qgis\\python
 
-**所以：启动本服务时应该用 python-qgis.bat，而不是裸的 python.exe。**
-本模块在此基础上再加一层保险：如果检测到 QT_PLUGIN_PATH 缺失，
-就主动探测 OSGeo4W 布局并补上，让子进程也能正常加载 Qt。
+**So: start this service with python-qgis.bat, not a bare python.exe.**
+This module adds another layer of safety on top: if QT_PLUGIN_PATH is found missing,
+it actively probes the OSGeo4W layout and fills it in, so child processes can load Qt too.
 """
 
 from __future__ import annotations
@@ -31,14 +31,14 @@ def _looks_like_osgeo4w_root(p: Path) -> bool:
 
 
 def find_osgeo4w_root() -> Path | None:
-    """探测 OSGeo4W 安装根目录（含 apps/qgis/bin 的那一层）。"""
+    """Probe the OSGeo4W install root (the level that contains apps/qgis/bin)."""
     cands: list[Path] = []
 
     for env in ("OSGEO4W_ROOT", "QGIS_PREFIX"):
         if os.environ.get(env):
             cands.append(Path(os.environ[env]))
 
-    # 从当前 Python 解释器位置反推：<root>/apps/Python312/python.exe
+    # Derive from the current Python interpreter location: <root>/apps/Python312/python.exe
     exe = Path(sys.executable).resolve()
     for parent in exe.parents:
         if _looks_like_osgeo4w_root(parent):
@@ -47,7 +47,7 @@ def find_osgeo4w_root() -> Path | None:
 
     if os.environ.get("QGIS_PREFIX_PATH"):
         qp = Path(os.environ["QGIS_PREFIX_PATH"])
-        # 可能是 <root>/apps/qgis，也可能是 <root>
+        # may be <root>/apps/qgis, or <root>
         for cand in (qp.parent.parent, qp):
             if _looks_like_osgeo4w_root(cand):
                 cands.append(cand)
@@ -69,9 +69,9 @@ def find_osgeo4w_root() -> Path | None:
 
 
 def ensure_qgis_env(verbose: bool = True) -> dict:
-    """确保 Qt / QGIS 相关环境变量就位。返回诊断信息。
+    """Make sure the Qt / QGIS related env vars are in place. Returns diagnostic info.
 
-    必须在 ``from qgis.core import ...`` **之前**调用。
+    Must be called **before** ``from qgis.core import ...``.
     """
     info: dict = {"changed": [], "root": None, "problems": []}
 
@@ -99,16 +99,16 @@ def ensure_qgis_env(verbose: bool = True) -> dict:
             os.environ[name] = value
             info["changed"].append(f"{name} = {value}")
 
-    # 1) Qt6 DLL 所在目录必须在 PATH 上
+    # 1) The directory holding the Qt6 DLLs must be on PATH
     add_path(qt6_apps / "bin")
-    # 2) QGIS 自身的 DLL
+    # 2) QGIS's own DLLs
     add_path(qgis_apps / "bin")
     add_path(root / "bin")
 
-    # 3) QGIS 前缀
+    # 3) QGIS prefix
     set_env("QGIS_PREFIX_PATH", str(qgis_apps).replace("\\", "/"))
 
-    # 4) Qt 插件路径 —— 这一步是 PyQt6 能否导入的关键
+    # 4) Qt plugin path — this step decides whether PyQt6 can be imported
     qt_plugin_dirs = [qgis_apps / "qtplugins", qt6_apps / "plugins"]
     existing = [str(p) for p in qt_plugin_dirs if p.is_dir()]
     if existing:
@@ -118,7 +118,7 @@ def ensure_qgis_env(verbose: bool = True) -> dict:
     else:
         info["problems"].append("未找到 Qt 插件目录（qtplugins / Qt6/plugins）")
 
-    # 5) PyQGIS 的 Python 包路径
+    # 5) PyQGIS Python package path
     py_path = qgis_apps / "python"
     if py_path.is_dir():
         cur = os.environ.get("PYTHONPATH", "")
@@ -129,7 +129,7 @@ def ensure_qgis_env(verbose: bool = True) -> dict:
         if sp not in sys.path:
             sys.path.insert(0, sp)
 
-    # 6) 无头运行必需
+    # 6) Required for headless operation
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("GDAL_FILENAME_IS_UTF8", "YES")
     os.environ.setdefault("VSI_CACHE", "TRUE")
@@ -143,15 +143,15 @@ def ensure_qgis_env(verbose: bool = True) -> dict:
 
 
 def validate_java_opts(opts: str) -> list[str]:
-    """检查 JAVA_TOOL_OPTIONS 里的堆参数是否合法。
+    """Check whether the heap parameters in JAVA_TOOL_OPTIONS are legal.
 
-    ⚠️ 实测教训：把堆写成 ``-Xmx4.5g`` 会让 JVM **启动失败**，而错误信息
-    打在 stdout 里不被 jpype 捕获，最终只抛一句无细节的
-    ``RuntimeError: Unable to start JVM``。真实报错是
-    ``Invalid maximum heap size: -Xmx4.5g`` —— HotSpot 的 ``-Xmx``
-    **不接受小数**（``4g``/``4500m`` 合法，``4.5g`` 非法）。
+    ⚠️ Measured lesson: writing the heap as ``-Xmx4.5g`` makes the JVM **fail to start**, and the
+    error goes to stdout where jpype does not capture it, so only a detail-less
+    ``RuntimeError: Unable to start JVM`` is raised. The real error is
+    ``Invalid maximum heap size: -Xmx4.5g`` — HotSpot's ``-Xmx``
+    **does not accept decimals** (``4g``/``4500m`` legal, ``4.5g`` illegal).
 
-    这个检查把那种"跑半小时才发现的诡异失败"提前到启动阶段暴露。
+    This check surfaces that "weird failure discovered after half an hour" at start-up instead.
     """
     import re
 
@@ -166,7 +166,7 @@ def validate_java_opts(opts: str) -> list[str]:
 
 
 def find_qgis_python() -> Path | None:
-    """找到 QGIS 自带的 Python 解释器（优先用 python-qgis.bat 的场景）。"""
+    """Find QGIS's bundled Python interpreter (preferred when using python-qgis.bat)."""
     root = find_osgeo4w_root()
     if root is None:
         return None
@@ -181,10 +181,10 @@ def find_qgis_python() -> Path | None:
 
 
 def find_qgis_launcher() -> Path | None:
-    """找到 QGIS 官方启动器 python-qgis.bat（Windows）。
+    """Find QGIS's official launcher python-qgis.bat (Windows).
 
-    用它启动才能保证 Qt 环境完整 —— 这是排查
-    "DLL load failed while importing QtCore" 的首选方案。
+    Launching through it is the only way to guarantee a complete Qt environment — this is the
+    first-choice workaround for "DLL load failed while importing QtCore".
     """
     root = find_osgeo4w_root()
     if root is None:
@@ -197,7 +197,7 @@ def find_qgis_launcher() -> Path | None:
 
 
 def find_plugin_dirs() -> list[str]:
-    """列出候选的 QGIS 插件目录（URock 所在位置）。"""
+    """List candidate QGIS plugin directories (where URock lives)."""
     root = find_osgeo4w_root()
     out: list[str] = []
     if os.environ.get("QGIS_PLUGINPATH"):
@@ -206,7 +206,7 @@ def find_plugin_dirs() -> list[str]:
     appdata_roots: list[Path] = []
     if os.environ.get("APPDATA"):
         appdata_roots.append(Path(os.environ["APPDATA"]))
-    # 某些环境会把 %APPDATA% 重定向，改从注册表读真实路径
+    # Some environments redirect %APPDATA%, so read the real path from the registry instead
     if sys.platform == "win32":
         try:
             import winreg                                   # noqa: PLC0415
@@ -228,7 +228,7 @@ def find_plugin_dirs() -> list[str]:
         for ver in ("QGIS4", "QGIS3"):
             out.append(str(base / "QGIS" / ver / "profiles" / "default"
                            / "python" / "plugins"))
-        # OSGeo4W 布局下也可能是 <root>/apps/qgis/python/plugins
+        # In the OSGeo4W layout it may also be <root>/apps/qgis/python/plugins
         out.append(str(base / "apps" / "qgis" / "python" / "plugins"))
 
     home = Path.home()

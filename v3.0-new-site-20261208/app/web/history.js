@@ -1,13 +1,13 @@
 /* =========================================================================
- * 历史记录面板
+ * History panel
  *
- * 设计要点
+ * Design notes
  * --------
- * 历史条目**不保存完整风场**。因为风速对 URock 是线性缩放的：
- *   重现任意历史结果 = 按风向取预计算库中的场 × (风速 / 参考风速)
- * 所以每条历史只需记录「风向 + 风速 + 统计摘要 + 渲染缩略图」。
+ * History entries **do not store the full wind field**. Wind speed is a linear scaling for URock:
+ *   reproduce any historical result = take the field for that direction from the precomputed library × (wind speed / reference wind speed)
+ * So each history entry only records "wind direction + wind speed + stats summary + rendered thumbnail".
  *
- * 这样 100 条历史合计约 20 MB，而不是 100 × 105 MB = 10.5 GB。
+ * This way 100 entries total about 20 MB, instead of 100 × 105 MB = 10.5 GB.
  * ========================================================================= */
 
 'use strict';
@@ -17,7 +17,7 @@ const HistoryPanel = (function () {
 
   const $ = (id) => document.getElementById(id);
 
-  /* 令牌只在内存里（见 login.js 的 LWAuth），这里的原生 fetch 也要手动带上。 */
+  /* The token lives in memory only (see LWAuth in login.js), so the raw fetch here must attach it manually. */
   const authHeaders = () => (window.LWAuth ? LWAuth.headers() : {});
 
   function fmtTime(ts) {
@@ -68,8 +68,8 @@ const HistoryPanel = (function () {
       const st = it.stats || {};
       const high = st.high_ratio !== undefined
         ? (st.high_ratio * 100).toFixed(1) + '%' : '–';
-      // 参考高度（2026-11-12 起可调）：风速只有配上"对应多高"才有意义，
-      // 老记录没有该字段时按默认 10 m 显示。
+      // Reference height (adjustable since 2026-11-12): a wind speed is only meaningful together with
+      // "measured at what height", so old records lacking the field fall back to the default 10 m.
       const refH = (it.ref_wind_height !== undefined && it.ref_wind_height !== null)
         ? Number(it.ref_wind_height) : 10;
       el.innerHTML =

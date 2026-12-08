@@ -1,6 +1,6 @@
-"""荔湾区大风风险网站 · 全局配置
+"""Liwan District High-Wind Risk Website · Global configuration
 
-所有可调参数集中在这里，便于现场标定与交付审计。
+All tunable parameters are centralized here, for on-site calibration and delivery audit.
 """
 
 from __future__ import annotations
@@ -10,14 +10,14 @@ import sys
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# 路径
+# Paths
 #
-# 目录层级：<仓库根>/app/server/config.py
-#   SERVER_DIR   = <仓库根>/app/server
-#   APP_DIR      = <仓库根>/app
-#   PROJECT_ROOT = <仓库根>
-# 建筑数据默认放在 <仓库根>/data/LIWANbuilding/ —— 与本项目既有的
-# data/LIWANbuilding/LIWANbuilding.shp 保持一致（非放在 app/ 下）。
+# Directory hierarchy: <repo root>/app/server/config.py
+#   SERVER_DIR   = <repo root>/app/server
+#   APP_DIR      = <repo root>/app
+#   PROJECT_ROOT = <repo root>
+# Building data lives in <repo root>/data/LIWANbuilding/ by default —— consistent with
+# this project's existing data/LIWANbuilding/LIWANbuilding.shp (not under app/).
 # ---------------------------------------------------------------------------
 SERVER_DIR = Path(__file__).resolve().parent
 APP_DIR = SERVER_DIR.parent
@@ -28,22 +28,24 @@ WORK_DIR = Path(os.environ.get("LW_WORK_DIR", APP_DIR / "work"))
 BUILDINGS_SHP = Path(os.environ.get(
     "LW_BUILDINGS", DATA_DIR / "LIWANbuilding" / "LIWANbuilding.shp"))
 
-RUNS_DIR = WORK_DIR / "runs"          # 每次计算的产物
-CACHE_DIR = WORK_DIR / "cache"        # 单值缓存（按签名索引）
-CONFIG_DIR = WORK_DIR / "config"      # 派生的建筑图层等
+RUNS_DIR = WORK_DIR / "runs"          # artifacts of each run
+CACHE_DIR = WORK_DIR / "cache"        # single-value cache (indexed by signature)
+CONFIG_DIR = WORK_DIR / "config"      # derived building layers etc.
 
 for _d in (WORK_DIR, RUNS_DIR, CACHE_DIR, CONFIG_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
-# 存储预算（2026-12-01）
+# Storage budget (2026-12-01)
 #
-# 结果目录按**空间**保留，不按条数：可用空间不够时按"复用次数最少 → 最旧"
-# 删参考档，并连带删除同风向同参数（分辨率/dz/封顶/风廓线）的不同风速条目。
-# 逻辑见 app/server/storage.py。三个开关：
-#   LW_MIN_FREE_GB   保底可用空间，默认 5（GB）
-#   LW_SIZE_SAFETY   提交前体积估算的余量，默认 1.15
-#   LW_RETENTION     0/false/off 关闭自动清理，默认开
+# Result directories are retained by **space**, not by count: when available space runs
+# short, delete reference runs by "fewest reuses → oldest", and drop along with them the
+# other wind-speed entries sharing the same direction and parameters
+# (resolution/dz/cap/wind profile).
+# Logic lives in app/server/storage.py. Three switches:
+#   LW_MIN_FREE_GB   reserved free space, default 5 (GB)
+#   LW_SIZE_SAFETY   headroom on the pre-submit size estimate, default 1.15
+#   LW_RETENTION     0/false/off disables auto-cleanup, on by default
 # ---------------------------------------------------------------------------
 MIN_FREE_BYTES = int(float(os.environ.get("LW_MIN_FREE_GB", "5") or 5) * 1024 ** 3)
 SIZE_SAFETY = float(os.environ.get("LW_SIZE_SAFETY", "1.15") or 1.15)
@@ -51,27 +53,33 @@ RETENTION_ON = str(os.environ.get("LW_RETENTION", "1")).lower() \
     not in ("0", "false", "off", "no")
 
 # ---------------------------------------------------------------------------
-# 登录（2026-10-29 新增：登录页 + 内存令牌）
+# Login (added 2026-10-29: login page + in-memory token)
 #
-# 账号密码走环境变量，默认值只用于"忘了配也能进去"：
+# Credentials come from environment variables; the defaults only exist so that a
+# forgotten config still lets you in:
 #   LW_LOGIN_USER / LW_LOGIN_PASSWORD
-#   LW_SESSION_TTL_S     令牌有效期（秒），默认 12 小时。
-#                        ⚠️ token 只存在浏览器内存里：刷新/关页必掉登录，
-#                        这个 TTL 只约束"同一个页面开很久"的情况。
-#   LW_SESSION_SECRET    签名密钥；不配则自动生成并落盘 work/.session_key
-#                        （落盘 → 服务重启后旧令牌不会突然全失效）
+#   LW_SESSION_TTL_S     token lifetime (seconds), default 12 hours.
+#                        ⚠️ the token lives only in browser memory: a refresh or closing the
+#                        page always logs you out, so this TTL only bounds "one page left
+#                        open for a long time".
+#   LW_SESSION_SECRET    signing key; if unset it is auto-generated and persisted to
+#                        work/.session_key (persisted → old tokens do not all go invalid on
+#                        a service restart)
 # ---------------------------------------------------------------------------
 LOGIN_USER = (os.environ.get("LW_LOGIN_USER") or "admin").strip()
 LOGIN_PASSWORD = os.environ.get("LW_LOGIN_PASSWORD") or "CHANGE_ME_LOGIN_PASSWORD"
 
-# 【2026-11-25】多账号：work/users.json（0600，只存 scrypt 哈希）。
-#   ⚠️ 一旦这个文件里有账号，上面的 LW_LOGIN_USER/LW_LOGIN_PASSWORD 立即失效
-#   （避免"强密码账号上线了，.env 里的旧弱口令还能进"这种后门）。
+# 【2026-11-25】Multi-account: work/users.json (0600, stores scrypt hashes only).
+#   ⚠️ Once this file has accounts in it, the LW_LOGIN_USER/LW_LOGIN_PASSWORD above stop
+#   working immediately (avoids the back door where a strong-password account is live but
+#   the old weak password in .env still gets in).
 USERS_FILE = WORK_DIR / "users.json"
 
-# 免密登录（2026-10-29 用户要求：点一下「登录」就进，不校验密码）
-# ⚠️ 打开后，**任何能访问这个站的人**点一下登录就能用整站（含提交计算）。
-#    想恢复校验：把 .env 里的 LW_AUTH_BYPASS 删掉或设为 0，再重启服务。
+# Password-free login (2026-10-29 request: one click on the "Login" button and you are in;
+# no password check)
+# ⚠️ Once enabled, **anyone who can reach this site** gets the whole site (including
+#    submitting calculations) with one click on login.
+#    To restore the check: delete LW_AUTH_BYPASS from .env or set it to 0, then restart the service.
 LOGIN_BYPASS = (os.environ.get("LW_AUTH_BYPASS") or "0").strip().lower() in (
     "1", "true", "yes", "on")
 
@@ -80,7 +88,7 @@ try:
 except ValueError:
     SESSION_TTL_S = 12 * 3600
 
-try:                                  # 正常包内导入；极端情况（当顶层模块跑）兜底
+try:                                  # normal in-package import; fallback for the extreme case (run as a top-level module)
     from . import auth as _auth       # noqa: E402
 except ImportError:                   # pragma: no cover
     import auth as _auth              # noqa: E402
@@ -89,85 +97,92 @@ SESSION_SECRET = _auth.load_secret(WORK_DIR,
                                    os.environ.get("LW_SESSION_SECRET") or None)
 
 # ---------------------------------------------------------------------------
-# QGIS / URock 环境
+# QGIS / URock environment
 # ---------------------------------------------------------------------------
 QGIS_PREFIX = os.environ.get("QGIS_PREFIX_PATH")
 
-# 必须与建筑图层坐标系一致（CGCS2000 / 3° 高斯-克吕格 38 带）
+# must match the building layer CRS (CGCS2000 / 3° Gauss-Krüger zone 38)
 WORK_CRS = os.environ.get("LW_WORK_CRS", "EPSG:4526")
 WEB_CRS = "EPSG:4326"
 
 # ---------------------------------------------------------------------------
-# URock 实际网格口径（2026-09-22 用真实运行反算确认）
+# URock's actual grid sizing (confirmed 2026-09-22 by back-calculation from a real run)
 #
-# ⚠️ 旧注释里的公式「层数 = (封顶高度+20)/dz + 1」**是错的**：它漏掉了
-#    Röckle 尾流区的高度 —— 屋顶角部/垂直再循环区的顶高可以明显超过建筑本身。
-#    按旧公式估 45 层 / 2,607 万单元，实际却是 69 层 / 3,988 万，偏高 **53%**，
-#    并直接导致第一次 2 m/s 任务在求解器阶段 OOM 失败（白跑 18 分钟）。
+# ⚠️ The formula in the old comment, "layers = (cap height+20)/dz + 1", **is wrong**: it
+#    omits the height of the Röckle wake zones — rooftop corner / vertical recirculation
+#    zone tops can clearly exceed the building itself.
+#    The old formula estimated 45 layers / 26.07 M cells, but the real result was
+#    69 layers / 39.88 M, i.e. **53%** high, and that directly made the first 2 m/s job
+#    fail with OOM in the solver stage (18 minutes wasted).
 #
-# 插件里的权威规则（processing_umep/functions/URock/InitWindField.py:1537-1560
-# 与 MainCalculation.py:556-560）：
-#     maxBuildZoneHeight = max(各区顶高)
-#         多数区（位移/位移涡/空腔/尾流/街谷/空腔背风/尾流背风）：Z_UP_THRESH
-#         屋顶垂直再循环：Hr   + 建筑高度
-#         屋顶角部再循环：Hccp + 建筑高度
-#     maxHeight    = max(建筑最高, maxBuildZoneHeight)
+# Authoritative rules in the plugin (processing_umep/functions/URock/InitWindField.py:1537-1560
+# and MainCalculation.py:556-560):
+#     maxBuildZoneHeight = max(zone top height)
+#         most zones (displacement/displacement eddy/cavity/wake/street canyon/
+#                      cavity lee/wake lee): Z_UP_THRESH
+#         rooftop vertical recirculation: Hr   + building height
+#         rooftop corner recirculation:   Hccp + building height
+#     maxHeight    = max(tallest building, maxBuildZoneHeight)
 #     sketchHeight = maxHeight + VERTICAL_EXTEND(=20)
-#     nz           = trunc(sketchHeight / dz) + 1     ← +1 是 Z=0 的那一行地面
+#     nz           = trunc(sketchHeight / dz) + 1     ← +1 is the Z=0 ground row
 #
-# ⚠️ 另一个坑：插件的 VERTICAL_RESOLUTION 是**整数**参数
-#    （processor/urock_processing_algorithm.py:345 parameterAsInt），
-#    所以这里配 2.5 实际会被取整成 2 —— 比预期更细、内存更多。
+# ⚠️ Another pitfall: the plugin's VERTICAL_RESOLUTION is an **integer** parameter
+#    (processor/urock_processing_algorithm.py:345 parameterAsInt),
+#    so configuring 2.5 here is actually rounded to 2 — finer than expected, more memory.
 #
-# 本域实测反算（平面网格 659×877，建筑封顶 90 m）：
-#     maxBuildZoneHeight = 116.648 m（屋顶角部再循环区，逐点求和）
+# Back-calculation measured on this domain (plan grid 659×877, building cap 90 m):
+#     maxBuildZoneHeight = 116.648 m (rooftop corner recirculation zone, summed per point)
 #     sketchHeight       = 136.648 m
-#     dz = 2  →  nz = trunc(136.648/2) + 1 = 69 层
-#     单元数 = 659 × 877 × 69 = 39,878,067（与求解器报错信息里的数组形状一致）
-#     单个数组 = 659·877·69·8 B = 304 MiB（float64）
+#     dz = 2  →  nz = trunc(136.648/2) + 1 = 69 layers
+#     cells = 659 × 877 × 69 = 39,878,067 (same as the array shape in the solver error message)
+#     single array = 659·877·69·8 B = 304 MiB (float64)
 #
-#    | 封顶 | 有效 dz | 层数 | 3D 单元   | 预计峰值内存 |
-#    |------|---------|------|-----------|--------------|
-#    |  90  |    2    |  69  | 39.9 M    | ≈5.1 GiB     | ← 实际跑的就是这一行
-#    |  90  |    3    |  46  | 26.6 M    | ≈3.4 GiB     |
-#    |  90  |    4    |  35  | 20.2 M    | ≈2.6 GiB     |
-#    |  60  |    2    |  50  | 28.9 M    | ≈3.7 GiB     |（封顶 60 m 时尾流区也变矮）
+#    | cap | eff. dz | layers | 3D cells | estimated peak memory |
+#    |-----|---------|--------|----------|-----------------------|
+#    |  90 |    2    |   69   | 39.9 M   | ≈5.1 GiB     | ← this is the row actually run
+#    |  90 |    3    |   46   | 26.6 M   | ≈3.4 GiB     |
+#    |  90 |    4    |   35   | 20.2 M   | ≈2.6 GiB     |
+#    |  60 |    2    |   50   | 28.9 M   | ≈3.7 GiB     |(wake zones get lower too at cap 60 m)
 #
-# 选 15 m 水平网格 + 90 m 封顶：>90 m 的建筑（约 540 栋）在高层区域的风场被
-# 低估，但**人行高度 1.5 m** 的结果主要受建筑密度、街谷与近地面尾流控制，
-# 对超高层的绝对高度不敏感。这一取舍必须写进结果报告。
+# Choosing a 15 m horizontal grid + 90 m cap: buildings above 90 m (about 540) have their
+# high-level wind field underestimated, but the **1.5 m pedestrian height** results are
+# governed mainly by building density, street canyons and near-ground wakes, and are
+# insensitive to the absolute height of supertall towers. This trade-off must be written
+# into the results report.
 # ---------------------------------------------------------------------------
-HORIZONTAL_RES = float(os.environ.get("LW_RES", 15.0))      # 水平网格（米）
-VERTICAL_RES = float(os.environ.get("LW_DZ", 2.0))          # 垂直网格（米，插件只接受整数）
-HEIGHT_CAP = float(os.environ.get("LW_HEIGHT_CAP", 90.0))   # 单次请求的默认建筑高度封顶（米）
-# 【2026-10-28】计算域构建时的封顶：**0 = 不封顶**（保留原始高度，本区最高 270 m）。
-#   这样"封顶"就变成**每次请求**的参数（引擎 --cap），而不是建域时一次性写死；
-#   旧行为（域里先削到 150 m）会让 >150 m 的请求完全无效。
+HORIZONTAL_RES = float(os.environ.get("LW_RES", 15.0))      # horizontal grid (m)
+VERTICAL_RES = float(os.environ.get("LW_DZ", 2.0))          # vertical grid (m, plugin accepts integers only)
+HEIGHT_CAP = float(os.environ.get("LW_HEIGHT_CAP", 90.0))   # default building height cap per request (m)
+# 【2026-10-28】Cap applied when building the domain: **0 = no cap** (keep the original
+#   heights; the tallest in this area is 270 m). This turns "cap" into a **per-request**
+#   parameter (engine --cap) instead of something baked in at domain build time; the old
+#   behaviour (clipping the domain to 150 m up front) made requests above 150 m ineffective.
 DOMAIN_CAP = float(os.environ.get("LW_DOMAIN_CAP", 0) or 0)
-OUTPUT_HEIGHT = float(os.environ.get("LW_OUT_HEIGHT", 1.5))  # 关注的行人高度（米）
+OUTPUT_HEIGHT = float(os.environ.get("LW_OUT_HEIGHT", 1.5))  # pedestrian height of interest (m)
 
-# URock/UMEP 官方声明的 3D 单元上限。注意：实测 3,988 万单元仍能跑通，
-# 所以这个数字应当理解为"官方建议上限"，而不是硬性拒绝阈值。
+# The 3D cell limit declared by URock/UMEP. Note: a measured 39.88 M cells still ran
+# through, so this number should be read as an "official recommended limit", not a hard reject threshold.
 MAX_3D_CELLS = 30_000_000
-VERTICAL_EXTEND = 20.0             # URock 在最高建筑之上预留的高度
-ZONE_HEIGHT_FACTOR = 1.3           # 尾流区顶高/建筑高度（本域实测 1.296，保守取 1.3）
-SOLVER_ARRAYS = 16                 # 求解器同时持有的同尺寸 float64 数组个数
-                                   # （WindSolver.solver 内 11 个 + 传入的 u0/v0/w0 = 14，留余量）
+VERTICAL_EXTEND = 20.0             # height URock reserves above the tallest building
+ZONE_HEIGHT_FACTOR = 1.3           # wake zone top / building height (measured 1.296 here, 1.3 used)
+SOLVER_ARRAYS = 16                 # number of same-size float64 arrays the solver holds at once
+                                   # (11 inside WindSolver.solver + incoming u0/v0/w0 = 14, margin left)
 
 
 def estimate_urock_shape(plan_cells: float,
                          height_cap: float | None = None,
                          dz: float | None = None) -> dict:
-    """按 URock 的**真实**规则估算垂直层数、单元数与峰值内存。
+    """Estimate vertical layers, cell count and peak memory using URock's **real** rules.
 
-    规则与证据见本文件上方注释块（2026-09-22 用真实运行反算确认）。
-    参数 dz 会按插件要求取整（插件参数是整数）。
+    Rules and evidence are in the comment block above in this file (confirmed 2026-09-22 by
+    back-calculation from a real run).
+    The dz argument is rounded as the plugin requires (the plugin parameter is an integer).
     """
     cap = float(HEIGHT_CAP if height_cap is None else height_cap)
     dz_eff = max(1, int(round(float(VERTICAL_RES if dz is None else dz))))
-    max_height = max(cap, cap * ZONE_HEIGHT_FACTOR)      # 尾流区顶高通常高于建筑本身
+    max_height = max(cap, cap * ZONE_HEIGHT_FACTOR)      # wake zone top is usually above the building itself
     sketch = max_height + VERTICAL_EXTEND
-    nz = int(sketch // dz_eff) + 1                       # +1 是 Z=0 的地面行
+    nz = int(sketch // dz_eff) + 1                       # +1 is the Z=0 ground row
     cells = int(plan_cells) * nz
     per_array_mib = cells * 8 / 1024 / 1024               # float64
     peak_gib = per_array_mib * SOLVER_ARRAYS / 1024
@@ -182,52 +197,59 @@ def estimate_urock_shape(plan_cells: float,
         "peak_gib": round(peak_gib, 2),
     }
 
-# 研究区口径：hull = 建筑外接凸包（比 bbox 省 37% 的凸包面积）
+# Study area definition: hull = building convex hull (saves 37% of the hull area vs. bbox)
 DOMAIN_MODE = os.environ.get("LW_DOMAIN", "hull")
-# 凸包外扩量。注意外扩会同时放大外包矩形，直接增加网格数，不宜过大。
+# Hull padding. Note that padding also enlarges the bounding rectangle, which directly
+# increases the grid count, so it should not be too large.
 HULL_PAD_M = float(os.environ.get("LW_HULL_PAD", 100.0))
 
 # ---------------------------------------------------------------------------
-# 风参数
+# Wind parameters
 # ---------------------------------------------------------------------------
-REF_WIND_HEIGHT = float(os.environ.get("LW_REF_HEIGHT", 10.0))  # 输入风速的高度
+REF_WIND_HEIGHT = float(os.environ.get("LW_REF_HEIGHT", 10.0))  # height of the input wind speed
 PROFILE_TYPE = os.environ.get("LW_PROFILE", "power")            # power/urban/user
 DEFAULT_WIND_SPEED = 10.0
-DEFAULT_WIND_DIRECTION = 180.0     # 来向，0=北，顺时针
+DEFAULT_WIND_DIRECTION = 180.0     # direction of origin, 0=north, clockwise
 
 # ---------------------------------------------------------------------------
-# 预计算库的参考风速
+# Reference wind speed of the precomputed library
 #
-# URock 的风场对参考风速**严格线性**（DEV_GUIDE §5.4 实测：2 vs 10 m/s 逐格比值
-# 0.20001、CV 1.62%、最小二乘斜率 0.9997、截距 0.00021 m/s）。所以库里每个风向
-# 只存一份参考风速档，其它风速由 app/server/derive_scaled.py 秒级缩放派生，
-# 不必再花 30 分钟重算。
+# URock's wind field is **strictly linear** in the reference wind speed (DEV_GUIDE §5.4
+# measurements: per-cell ratio at 2 vs 10 m/s 0.20001, CV 1.62%, least-squares slope 0.9997,
+# intercept 0.00021 m/s). So the library stores only one reference wind speed entry per
+# direction, and other speeds are derived by second-level scaling in
+# app/server/derive_scaled.py instead of spending another 30 minutes recomputing.
 #
-# ⚠️ 这个值必须等于库里各档位计算时用的风速（当前 12 档全部在 10 m/s 下算的）；
-#    改它会让参数指纹变化、既有缓存全部失效（等于要重建整个库）。
+# ⚠️ This value must equal the wind speed used when computing each library entry (all
+#    12 entries are currently computed at 10 m/s); changing it changes the parameter
+#    fingerprint and invalidates every existing cache (i.e. the whole library must be rebuilt).
 # ---------------------------------------------------------------------------
 REF_WIND_SPEED = float(os.environ.get("LW_REF_WIND_SPEED", 10.0))
 
 # ---------------------------------------------------------------------------
-# 风险分级阈值（作用在 1.5 m 行人高度的阵风风速上）
+# Risk classification thresholds (applied to gust speed at 1.5 m pedestrian height)
 #
-# 依据：行人风环境舒适度与安全准则的常见量级，结合荔湾老城区特征
-# （老人比例高、骑楼/雨棚/广告牌密集、行道树多）做保守裁剪。
-# ⚠️ 上线前必须用本地实测数据标定，并把最终值写入 model_params.json。
+# Basis: common magnitudes from pedestrian wind comfort and safety criteria, trimmed
+# conservatively for the traits of Liwan's old town (high share of elderly residents,
+# dense arcades/canopies/billboards, many street trees).
+# ⚠️ Must be calibrated with local measured data before going live, and the final
+#    values written into model_params.json.
 # ---------------------------------------------------------------------------
-GUST_FACTOR = float(os.environ.get("LW_GUST_FACTOR", 1.5))   # 阵风因子
-# 计算结果按"建筑足迹外扩 N 个格子"裁剪（2026-11-05 用户要求）：
-# 计算域是建筑凸包，角上有大片无建筑空白，裁掉后图面干净；
-# 用建筑而不是区界，是因为数据里有区界之外的建筑，那些建筑也要有数据。
-# 设 0 或负数 = 关闭裁剪。
-MASK_BUFFER_CELLS = float(os.environ.get("LW_MASK_CELLS", 5))   # 2026-11-05：3 → 5 格
-# 闭运算半径（**米**）：把宽度小于 2×半径的内部空隙填平（街道/院子/操场/水面），
-# 图面才不会像蜂窝；外轮廓仍贴着建筑真实边界。设 0 = 只做外扩不做填充。
-# 换算成格子数 = 半径 / 格宽，所以 10 m 与 20 m 网格填掉的实际宽度一致。
+GUST_FACTOR = float(os.environ.get("LW_GUST_FACTOR", 1.5))   # gust factor
+# Results are clipped to "building footprint buffered by N cells" (2026-11-05 user request):
+# the domain is the building convex hull and its corners hold large building-free blanks, so
+# clipping keeps the maps clean. Buildings rather than district boundaries are used because
+# the data contains buildings outside the district boundary, and those need data too.
+# 0 or a negative value disables clipping.
+MASK_BUFFER_CELLS = float(os.environ.get("LW_MASK_CELLS", 5))   # 2026-11-05: 3 → 5 cells
+# Closing radius (**metres**): fills internal gaps narrower than 2×radius (streets/courtyards/
+# playgrounds/water) so the map does not look like a honeycomb; the outer contour still
+# follows the real building boundary. 0 = buffer only, no fill.
+# Converted to cells = radius / cell width, so 10 m and 20 m grids fill the same actual width.
 MASK_CLOSE_M = float(os.environ.get("LW_MASK_CLOSE_M", 300))
 
 RISK_LEVELS = [
-    # (等级编号, 名称, 阵风风速下限 m/s, 颜色)
+    # (level id, name, gust speed lower bound m/s, colour)
     (1, "低",   0.0,  "#2c7bb6"),
     (2, "中",   8.0,  "#abd9e9"),
     (3, "高",   13.0, "#ffffbf"),
@@ -236,26 +258,27 @@ RISK_LEVELS = [
 ]
 
 # ---------------------------------------------------------------------------
-# 服务
+# Service
 #
-# 【默认：仅本机可访问】
+# 【Default: local machine only】
 #
-# 绑定策略的演进过程（都是实测踩出来的，记下来避免重犯）：
-#   ① 最初绑 127.0.0.1 → 但本机 localhost 优先解析到 IPv6 的 ::1，
-#      IPv4-only 监听导致 ::1 连不上，浏览器打不开网站。
-#   ② 改成绑 0.0.0.0 → localhost 能用了，但**所有网卡都被监听**，
-#      整个局域网都能访问（实测 http://<SERVER_IP>:8077 返回 200）。
-#   ③ 当前方案：**同时绑 IPv4 回环 127.0.0.1 与 IPv6 回环 ::1**。
-#      只监听回环接口，局域网网卡根本不监听；同时 localhost 与 127.0.0.1 都通。
+# Evolution of the bind strategy (all learned by measurement, recorded to avoid repeats):
+#   ① first bound to 127.0.0.1 → but localhost resolves to IPv6 ::1 first on this machine, so
+#      an IPv4-only listener left ::1 unreachable and the browser could not open the site.
+#   ② changed to binding 0.0.0.0 → localhost worked, but **every NIC was being listened on**,
+#      so the whole LAN could reach it (measured: http://<SERVER_IP>:8077 returned 200).
+#   ③ current scheme: **bind IPv4 loopback 127.0.0.1 and IPv6 loopback ::1 together**.
+#      Only loopback interfaces are listened on, LAN NICs are not listened on at all, and both
+#      localhost and 127.0.0.1 work.
 #
-# LOOPBACK_ONLY = True 时的安全保证：
-#   · 只绑定回环地址（127.0.0.1 / ::1），局域网无法连接
-#   · 拒绝非回环来源的连接（双保险）
-#   · 校验 Host 头，拒绝非本机主机名（防 DNS 重绑定）
+# Safety guarantees when LOOPBACK_ONLY = True:
+#   · only loopback addresses are bound (127.0.0.1 / ::1), the LAN cannot connect
+#   · connections from non-loopback origins are rejected (belt and braces)
+#   · the Host header is validated and non-local hostnames are rejected (anti DNS rebinding)
 #
-# 如需临时让局域网内其他设备访问（例如给同事演示），显式设置：
+# To temporarily let other devices on the LAN in (e.g. demoing to a colleague), set explicitly:
 #     set LW_HOST=0.0.0.0
-# 此时会打印醒目警告。**默认必须是安全的。**
+# A prominent warning is printed in that case. **The default must be safe.**
 # ---------------------------------------------------------------------------
 LOOPBACK_ONLY = os.environ.get("LW_LOOPBACK_ONLY", "1").lower() not in (
     "0", "false", "no", "off")
@@ -263,26 +286,30 @@ HOST = os.environ.get("LW_HOST", "127.0.0.1")
 PORT = int(os.environ.get("LW_PORT", 8077))
 
 # ---------------------------------------------------------------------------
-# 底图 / 地图服务
+# Basemaps / map services
 #
-# ⚠️ 高德 Key 与安全密钥**必须走环境变量**，不要硬编码进代码或提交进版本库。
-#    当前版本的服务仅本机可访问，密钥只在 localhost 页面出现，风险较低；
-#    但**正式对外服务前必须重新申请 Key 并填写域名白名单**
-#    （见 data_license.md 的合规说明）。
+# ⚠️ The AMap Key and security code **must come from environment variables**; do not hardcode
+#    them into the code or commit them to the repository.
+#    The current version is reachable only from this machine and the key only appears on
+#    localhost pages, so the risk is low; but **before any public-facing service you must
+#    re-apply for the Key and fill in the domain whitelist** (see the compliance notes in
+#    data_license.md).
 #
-# ⚠️ 接入高德后要注意其服务条款的排他性：
-#    "使用高德地图Web服务API期间，您及您的关联方不再使用任何第三方
-#     以任何形式提供的所有地图服务" —— 因此不能同时提供天地图等第三方底图。
-#    底图列表由 BASEMAP_ENABLED 控制，默认只启用高德。
+# ⚠️ After integrating AMap, mind the exclusivity clause in its terms of service:
+#    "While using the AMap Web Service API, you and your affiliates shall no longer use any
+#     map service provided in any form by any third party" —— therefore third-party basemaps
+#    such as Tianditu cannot be offered at the same time.
+#    The basemap list is controlled by BASEMAP_ENABLED, and by default only AMap is enabled.
 #
-# 坐标系：高德为 GCJ-02，计算结果为 WGS84，前端会做转换（app/web/gcj.js）
+# CRS: AMap is GCJ-02, computation results are WGS84, the front end converts (app/web/gcj.js)
 # ---------------------------------------------------------------------------
 AMAP_KEY = os.environ.get("LW_AMAP_KEY", os.environ.get("AMAP_KEY", ""))
 AMAP_SECURITY_CODE = os.environ.get(
     "LW_AMAP_SECURITY", os.environ.get("AMAP_SECURITY_CODE", ""))
 
-# 可用的底图源（前端据此渲染切换按钮）
-# 只要配了 AMAP_KEY，就默认用高德；未配则退回无底图模式，保证离线可用。
+# Available basemap sources (the front end renders the switch buttons from these)
+# As long as AMAP_KEY is set, AMap is used by default; otherwise it falls back to no-basemap
+# mode, keeping offline use working.
 def basemaps() -> list[dict]:
     out: list[dict] = []
     if AMAP_KEY:
@@ -292,13 +319,13 @@ def basemaps() -> list[dict]:
             "type": "amap",
             "crs": "GCJ-02",
         })
-        # 高德卫星图（同样是 GCJ-02，属于高德自有服务，不违反排他条款）
+        # AMap satellite imagery (also GCJ-02, an AMap-owned service, so it does not violate the exclusivity clause)
         out.append({
             "id": "amap-satellite",
             "name": "高德影像",
             "type": "amap",
             "crs": "GCJ-02",
-            "satellite": True,      # ★ 影像图必须用 TileLayer.Satellite（mapStyle 不认 satellite）
+            "satellite": True,      # ★ imagery must use TileLayer.Satellite (mapStyle does not accept satellite)
         })
     out.append({
         "id": "none",
@@ -310,7 +337,7 @@ def basemaps() -> list[dict]:
 
 
 def available_ram_gb() -> float:
-    """可用物理内存（GB）。取不到时返回 0。"""
+    """Available physical memory (GB). Returns 0 if it cannot be determined."""
     try:
         if sys.platform == "win32":
             import ctypes
@@ -340,20 +367,22 @@ def available_ram_gb() -> float:
 
 
 def default_java_opts() -> str:
-    """按可用内存自适应 JVM 参数。
+    """Adapt the JVM options to the available memory.
 
-    为什么必须自适应：在本机试跑时，JVM 因可用内存不足**直接崩溃**
-    （留下 hs_err_pid*.log），而不是优雅报错。堆开得比可用内存还大是最常见的
-    现场故障，所以这里按实测可用内存的 55% 取堆上限，并夹在 1–8 GB 之间。
+    Why adaptation is mandatory: on trial runs on this machine the JVM **crashed outright**
+    from insufficient available memory (leaving hs_err_pid*.log) instead of failing gracefully.
+    A heap larger than available memory is the most common on-site failure, so the heap cap
+    here is 55% of the measured available memory, clamped to 1–8 GB.
 
-    ⚠️ **堆值必须用整数兆字节，不能用小数 GB。**
-    实测教训：写成 ``-Xmx4.5g`` 会让 JVM 启动失败，且错误信息出现在
-    stdout 而不被 jpype 捕获，最终只看到一句无细节的
-    ``RuntimeError: Unable to start JVM``，极难定位。真实报错是：
+    ⚠️ **The heap value must be integer megabytes, never fractional GB.**
+    Measured lesson: writing ``-Xmx4.5g`` makes JVM startup fail, and the error message goes to
+    stdout without being captured by jpype, so all you see is a detail-free
+    ``RuntimeError: Unable to start JVM``, which is extremely hard to pin down. The real
+    error is:
 
         Invalid maximum heap size: -Xmx4.5g
 
-    HotSpot 的 ``-Xmx`` 不接受小数（``4g``、``4500m`` 合法，``4.5g`` 非法）。
+    HotSpot's ``-Xmx`` does not accept fractions (``4g`` and ``4500m`` are valid, ``4.5g`` is not).
     """
     avail = available_ram_gb()
     if avail <= 0:
@@ -369,15 +398,16 @@ def default_java_opts() -> str:
 
 JAVA_TOOL_OPTIONS = os.environ.get("JAVA_TOOL_OPTIONS") or default_java_opts()
 
-# 并发计算进程数。每个 URock 进程峰值内存约 4–6 GB，必须按内存而非 CPU 核数设。
-# 经验值：可用内存每 6 GB 允许 1 个并发，最多 4 个。
+# Number of concurrent calculation processes. Each URock process peaks at about 4–6 GB, so
+# size this by memory, not by CPU core count.
+# Rule of thumb: 1 concurrent job per 6 GB of available memory, at most 4.
 MAX_CONCURRENT_JOBS = int(os.environ.get(
     "LW_MAX_JOBS",
     max(1, min(4, int(available_ram_gb() // 6) or 1))))
 
 
 def risk_level(v_gust: float) -> tuple[int, str, str]:
-    """按阵风风速返回 (等级, 名称, 颜色)。"""
+    """Return (level, name, colour) for the given gust speed."""
     level, name, color = RISK_LEVELS[0][0], RISK_LEVELS[0][1], RISK_LEVELS[0][3]
     for (lv, nm, lo, col) in RISK_LEVELS:
         if v_gust >= lo:

@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
-"""沙箱通用运行器（阶段 7「全区分块并行」的试验底座）。
+"""Generic sandbox runner (test bed for stage 7 "per-region block parallelism").
 
-与既有脚手架的关系
-------------------
-    reference_run.py : 生产插件 + QGIS（**参照组**，绝不改动）
-    standalone_run.py: 沙箱引擎端到端（但会 rmtree 整个 run 目录，输入必须放在
-                       该目录内，不适合"输入固定、输出反复换"的试验）
-    halo_run.py      : 本文件。**输入与输出彻底分离**，可反复跑同一份输入、
-                       只换输出目录/分辨率，并把"时间 + 峰值内存 + 求解器轮数"
-                       落盘，供 L 定标实验批量调用。
+Relationship to the existing scaffolding
+----------------------------------------
+    reference_run.py : production plugin + QGIS (**reference group**, never touched)
+    standalone_run.py: sandbox engine end-to-end (but it rmtree's the whole run
+                       directory, so the input must live inside that directory —
+                       unsuitable for "fixed input, repeatedly swapped output" tests)
+    halo_run.py      : this file. **Input and output fully separated**; the same input
+                       can be run repeatedly while only the output directory/resolution
+                       change, and "time + peak memory + solver iterations" are written
+                       to disk so L-calibration experiments can call it in batches.
 
-硬性约束（照 R1~R8）
---------------------
-* 只在 `LIWANwind/` 内写入。`--out` 越界即拒绝执行。
-* 绝不 import qgis / processing / app.server（用 engine/src/compat 的 processing 替身）。
-* 输入 `.fgb` 可以来自 `app/work/`（**只读**），绝不修改。
+Hard constraints (per R1~R8)
+----------------------------
+* Write only inside `LIWANwind/`. An out-of-bounds `--out` rejects execution.
+* Never import qgis / processing / app.server (use the processing shim in engine/src/compat).
+* The input `.fgb` may come from `app/work/` (**read-only**); never modify it.
 
-用法
-----
+Usage
+-----
     halo_run.py --buildings <in.fgb> --out <dir> --res 15 --dz 3 --cap 150 \
                 --dir 180 --speed 10 --zout 1.5 [--tag name]
 """
@@ -44,7 +46,7 @@ RUNS = HERE / "runs"
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
-# --------------------------------------------------------------- 峰值内存
+# --------------------------------------------------------------- peak memory
 class _PMC(ctypes.Structure):
     _fields_ = [("cb", ctypes.wintypes.DWORD),
                 ("PageFaultCount", ctypes.wintypes.DWORD),
@@ -59,10 +61,11 @@ class _PMC(ctypes.Structure):
 
 
 def peak_mem_gb() -> float:
-    """当前进程峰值工作集（GB）。
+    """Peak working set of the current process (GB).
 
-    ⚠️ 必须显式声明 argtypes/restype：否则 GetCurrentProcess() 的伪句柄 -1
-    会被 ctypes 截成 int32，GetProcessMemoryInfo 静默失败返回 0（阶段 0.2 的坑）。
+    ⚠️ argtypes/restype must be declared explicitly: otherwise the pseudo handle -1
+    from GetCurrentProcess() is truncated to int32 by ctypes and GetProcessMemoryInfo
+    fails silently, returning 0 (the pitfall from stage 0.2).
     """
     try:
         k32 = ctypes.windll.kernel32
@@ -84,20 +87,22 @@ def peak_mem_gb() -> float:
 
 
 # ---------------------------------------------------------------------------
-# 【A · §5 SQL 计时探针】`LIWANWIND_SQL_TRACE=1`
+# 【A · §5 SQL timing probe】`LIWANWIND_SQL_TRACE=1`
 # ---------------------------------------------------------------------------
 class _SQLTrace:
-    """给 `cursor.execute` / `executemany` 装计时（**只在测试脚本里 monkey-patch，
-    引擎源码一行不改**）。
+    """Add timing around `cursor.execute` / `executemany` (**monkey-patched only in
+    the test script; not one line of engine source is changed**).
 
-    动机：`[9.2计时]` 只能给出"某阶段 300 s"，不能给出"这 300 s 花在哪条 SQL 上"
-    （`removeBuildZonePoints` 305 s / `affectsPointToBuildZone` 327 s 至今是黑盒）。
+    Motivation: `[9.2计时]` can only say "some stage took 300 s", it cannot say
+    "which SQL those 300 s went into" (`removeBuildZonePoints` 305 s /
+    `affectsPointToBuildZone` 327 s are still a black box).
 
-    产出：
-      * 超过 `LIWANWIND_SQL_TRACE_MIN`（默认 **0.5 s**）的语句**立刻打印一行**，
-        它与 `[9.2计时]` 标记在日志里**按顺序交错** ⇒ 可精确归到阶段；
-      * 结束时按"语句种类"汇总（次数/总秒/占比）；
-      * 最慢 15 条（种类 + SQL 前 160 字）。
+    Output:
+      * statements slower than `LIWANWIND_SQL_TRACE_MIN` (default **0.5 s**) are
+        **printed immediately as one line**, and they **interleave in order** with
+        the `[9.2计时]` markers in the log ⇒ exact stage attribution;
+      * on exit, a summary by "statement kind" (count / total seconds / share);
+      * the 15 slowest (kind + first 160 chars of the SQL).
     """
 
     def __init__(self):
@@ -111,16 +116,19 @@ class _SQLTrace:
                 os.environ.get("LIWANWIND_SQL_TRACE_MIN", "0.5"))
         except ValueError:
             self.min_slow = 0.5
-        # 【2026-10-19 · P5-1 收尾】把 `a;;b;;c` 这种"多条语句塞一次 execute"
-        # 拆成逐条执行并分别计时 —— **只在探针里**做，用来回答
-        # "那条 292.5 s 的批语句里，是建索引慢还是 CTAS 慢"。
-        # 语义：同一连接、同一顺序、同一 SQL 文本，只是分多次 execute ⇒ 结果不变
-        # （该批全是 DDL/CTAS）；无参数语句才拆。
+        # 【2026-10-19 · P5-1 wrap-up】Split `a;;b;;c` style "several statements
+        # packed into one execute" into per-statement execution with separate
+        # timings — **only inside the probe** — to answer
+        # "in that 292.5 s batch statement, is index creation or the CTAS the slow part".
+        # Semantics: same connection, same order, same SQL text, just several execute
+        # calls ⇒ same result (the batch is all DDL/CTAS); only parameterless
+        # statements get split.
         self.split = os.environ.get(
             "LIWANWIND_SQL_TRACE_SPLIT", "0").strip() == "1"
-        # 【W43】> `LIWANWIND_SQL_DUMP_MIN`（默认 5 s）的语句：把**完整 SQL** 落盘，
-        #   并尝试 `EXPLAIN` 把执行计划一起存下来。动机：W41 的 `[SQL]` 行只截前
-        #   160 字，正好把 `ZONE_LENGTH` 的 join/ON 子句截掉了，导致 W42 猜错键。
+        # 【W43】Statements slower than `LIWANWIND_SQL_DUMP_MIN` (default 5 s): write the
+        #   **full SQL** to disk, and try `EXPLAIN` to save the plan alongside.
+        #   Motivation: the W41 `[SQL]` lines truncated at 160 chars, which cut off
+        #   exactly the `ZONE_LENGTH` join/ON clause and made W42 guess the wrong key.
         try:
             self.dump_min = float(
                 os.environ.get("LIWANWIND_SQL_DUMP_MIN", "5.0"))
@@ -133,7 +141,7 @@ class _SQLTrace:
 
     @staticmethod
     def _split_sql(sql):
-        """按 `;` 拆语句（**引号感知**：`'...'` / `"..."` 内的 `;` 不拆）。"""
+        """Split statements on `;` (**quote-aware**: a `;` inside `'...'` / `"..."` does not split)."""
         out, buf, quote = [], [], None
         for ch in str(sql):
             if quote:
@@ -202,7 +210,7 @@ class _SQLTrace:
             self._dump_sql(sql, dt, kind)
 
     def _dump_sql(self, sql, dt: float, kind: str) -> None:
-        """把慢语句的**完整文本**与 `EXPLAIN` 计划落盘（W43）。"""
+        """Write the **full text** of a slow statement and its `EXPLAIN` plan to disk (W43)."""
         try:
             os.makedirs(self.dump_dir, exist_ok=True)
             self._dump_n += 1
@@ -231,7 +239,7 @@ class _SQLTrace:
     def install(self, cursor):
         orig_exec = cursor.execute
         orig_many = cursor.executemany
-        self._orig_exec = orig_exec      # 【W43】落盘时用它跑 EXPLAIN（绕过计时包装）
+        self._orig_exec = orig_exec      # 【W43】used to run EXPLAIN on dump (bypasses the timing wrapper)
         self._cur = cursor
 
         def _exec(sql, *a, **kw):
@@ -270,15 +278,17 @@ class _SQLTrace:
 
         cursor.execute = _exec
         cursor.executemany = _many
-        # 【W45】`fetchall` 才是大 SELECT 真正花时间的地方（`execute` 只发语句）。
-        #   把"execute 之后到 fetchall 返回"的时间归给那条 SQL，并在超阈值时落盘。
+        # 【W45】`fetchall` is where a large SELECT really spends its time (`execute`
+        #   only sends the statement). Attribute the "execute done → fetchall returned"
+        #   time to that SQL, and dump it when over the threshold.
         _orig_fetchall = cursor.fetchall
 
         def _fetchall():
             _r = _orig_fetchall()
             try:
-                # ⚠️ 每条 execute 只归因**一次**（否则同一条 SQL 的每次 fetchall 都会
-                #    重复计同一个耗时 —— W45 首跑就是这么刷出 1000+ 个重复 dump 的）
+                # ⚠️ Attribute **once** per execute (otherwise every fetchall of the same
+                #    SQL counts the same elapsed time again — that is how the first W45 run
+                #    spewed 1000+ duplicate dumps)
                 if getattr(self, "_pending", False):
                     self._pending = False
                     _dt = (time.perf_counter()
@@ -316,7 +326,7 @@ class _SQLTrace:
 
 
 def _bench_io(cur):
-    """量三种"整表读回 Python"通道的差距（`LIWANWIND_BENCH_IO=1`）。"""
+    """Measure the gap between three channels for "reading a whole table back into Python" (`LIWANWIND_BENCH_IO=1`)."""
     import time as _t
     import numpy as _np
     import pandas as _pd
@@ -333,13 +343,15 @@ def _bench_io(cur):
     xs = (38422660.0 + rng.random(nrow) * 5000.0)
     ys = (2554708.0 + rng.random(nrow) * 5000.0)
     _t0 = _t.perf_counter()
-    # 用多值 INSERT（与管线里 executemany_fast 同一手法），确保造表本身不是瓶颈
+    # Use multi-value INSERT (the same trick as executemany_fast in the pipeline) so table
+    # creation itself is not the bottleneck
     payload = []
     for i in range(nrow):
         payload.append([xs[i], ys[i]] + [float(rng.random()) for _ in range(ncol)]
                        + [int(i % 97)])
     print("[BENCH-IO] 造表数据准备 %.1f s" % (_t.perf_counter() - _t0), flush=True)
-    # 用 SQL 自己造，避免 jpype 写 322 万个值（那本身就是我们要量测的东西）
+    # Build it with SQL instead, avoiding jpype writing 3.22M values (which is exactly
+    # what we want to measure)
     cur.execute("DROP TABLE IF EXISTS BENCH_IO")
     cur.execute("CREATE TABLE BENCH_IO(THE_GEOM GEOMETRY, "
                 + ", ".join(["C%d DOUBLE" % i for i in range(ncol)])
@@ -353,7 +365,7 @@ def _bench_io(cur):
     cur.execute("SELECT COUNT(*) FROM BENCH_IO")
     print("[BENCH-IO] 表就绪：%d 行" % cur.fetchall()[0][0], flush=True)
 
-    # ① 现状：SELECT * + fetchall
+    # ① Status quo: SELECT * + fetchall
     _t0 = _t.perf_counter()
     cur.execute("SELECT * FROM BENCH_IO")
     _r1 = cur.fetchall()
@@ -361,7 +373,7 @@ def _bench_io(cur):
     print("[BENCH-IO] ① SELECT * + fetchall        %7.2f s（%d 行）"
           % (t1, len(_r1)), flush=True)
 
-    # ② 只读标量列（无几何）
+    # ② Scalar columns only (no geometry)
     _t0 = _t.perf_counter()
     cur.execute("SELECT " + ", ".join(["C%d" % i for i in range(ncol)] + ["I1"])
                 + " FROM BENCH_IO")
@@ -387,7 +399,7 @@ def _bench_io(cur):
     print("[BENCH-IO] ⇒ ①/③ = %.2fx · ①/② = %.2fx"
           % (t1 / t3 if t3 else 0, t1 / t2 if t2 else 0), flush=True)
 
-    # ④ 精度核对：fetchall 的值 与 CSV 读回的值 **是否逐位相同**
+    # ④ Precision check: are the fetchall values and the CSV-read-back values **bit-identical**
     _np_ok = True
     _worst = 0.0
     _nbad = 0
@@ -402,8 +414,9 @@ def _bench_io(cur):
     print("[BENCH-IO]    ⇒ %s" % ("**逐位相同**" if _nbad == 0 else "**有差异！不可直接用**"),
           flush=True)
 
-    # ⑤ 变体：CSV 里把数值列 **CAST 成 VARCHAR**（H2 的 DOUBLE→VARCHAR 用
-    #    `Double.toString`，是"最短可往返"表示）⇒ 看能否既快又逐位精确
+    # ⑤ Variant: **CAST the numeric columns to VARCHAR** in the CSV (H2's DOUBLE→VARCHAR
+    #    uses `Double.toString`, the "shortest round-trippable" form) ⇒ see whether it can
+    #    be both fast and bit-exact
     _csv2 = os.path.join(_tf.gettempdir(), "bench_io2.csv")
     _sel2 = ", ".join(["CAST(C%d AS VARCHAR) AS C%d" % (i, i) for i in range(ncol)]
                       + ["CAST(I1 AS VARCHAR) AS I1"])
@@ -432,8 +445,9 @@ def _bench_io(cur):
     except OSError:
         pass
 
-    # ⑥ 变体：把 DOUBLE 用 **Java 的 `Double.doubleToLongBits`** 转成 BIGINT 再落 CSV
-    #    （整数文本是精确的）⇒ Python 侧 `view(float64)` 还原。检验"既快又逐位精确"。
+    # ⑥ Variant: turn DOUBLE into BIGINT with **Java's `Double.doubleToLongBits`** and write
+    #    it to CSV (integer text is exact) ⇒ restore on the Python side with `view(float64)`.
+    #    Tests "fast and bit-exact at the same time".
     try:
         cur.execute('CREATE ALIAS IF NOT EXISTS D2L FOR '
                     '"java.lang.Double.doubleToLongBits"')
@@ -476,12 +490,13 @@ def _bench_io(cur):
 
 
 def _install_stage_trace(mc, obstacles, savedata) -> None:
-    """【函数级计时探针】`LIWANWIND_STAGE_TRACE=1`
+    """【Function-level timing probe】`LIWANWIND_STAGE_TRACE=1`
 
-    第 12 节（旋转 + 保存 + 写盘）实测 ≈402 s，其中 **SQL 只占 62 s ⇒ ≈340 s 是纯
-    Python，历史上从未被审计过**；第 2~4 节同理（320 s，SQL 只占 50 s）。
-    这里 monkey-patch 这些段里真正干活的函数（**引擎源码不改**），
-    打印每次调用的耗时（≥ `LIWANWIND_STAGE_TRACE_MIN`，默认 0.3 s）。
+    Section 12 (rotation + saving + writing to disk) measured ≈402 s, of which **SQL is
+    only 62 s ⇒ ≈340 s is pure Python, never audited in the past**; sections 2~4 are the
+    same (320 s, SQL only 50 s). Here we monkey-patch the functions that actually do the
+    work in those sections (**no engine source changes**) and print the time of every call
+    (≥ `LIWANWIND_STAGE_TRACE_MIN`, default 0.3 s).
     """
     t_s = [time.perf_counter()]
     try:
@@ -521,13 +536,14 @@ def _install_stage_trace(mc, obstacles, savedata) -> None:
                                          (a[1] if len(a) > 1 else {}) or {})))
     _wrap(savedata, "saveBasicOutputs")
     _wrap(savedata, "saveRockleZones")
-    # 【收尾拆解】`saveData` 自己是 `from .Obstacles import windRotation`（独立引用）
-    #   ⇒ 必须**单独包**，否则每层写盘内部那次旋转在日志里看不见。
+    # 【wrap-up breakdown】`saveData` itself does `from .Obstacles import windRotation` (a
+    #   separate reference) ⇒ it must be **wrapped separately**, otherwise the per-layer
+    #   rotation inside the save stays invisible in the log.
     _wrap(savedata, "windRotation")
     _wrap(savedata, "saveTable",
           lambda a, k: "table=%s" % (k.get("tableName") or
                                      (a[1] if len(a) > 1 else "?")))
-    # 【第 2~4 节】实测 15 m 共 320 s（SQL 只占 50 s）⇒ 逐函数计时定位 Python 大头
+    # 【sections 2~4】15 m measured at 320 s total (SQL only 50 s) ⇒ per-function timing to locate the Python bulk
     for _n in ("createsBlocks", "identifyBlockAndCavityBase",
                "initUpwindFacades", "updateUpwindFacadeBase",
                "initDownwindFacades"):
@@ -552,11 +568,11 @@ def _install_stage_trace(mc, obstacles, savedata) -> None:
 
 
 def _assert_sandbox(p: Path) -> Path:
-    """把输出目录限定在允许的根目录内（防误写到系统目录）。
+    """Confine the output directory to the allowed roots (prevents stray writes to system dirs).
 
-    默认根 = `LIWANwind/`；`LIWANWIND_SANDBOX=/abs/path` 可**追加**另一个允许的根。
-    新站（`/opt/liwan`）就是这么用的：站点产物写在自己的树里，
-    不混进引擎目录。越界仍然直接报错。
+    Default root = `LIWANwind/`; `LIWANWIND_SANDBOX=/abs/path` can **add** another allowed
+    root. That is how the new site (`/opt/liwan`) is used: site artifacts go into their own
+    tree and are not mixed into the engine directory. Out of bounds still raises directly.
     """
     rp = p.resolve()
     roots = [SANDBOX.resolve()]
@@ -572,21 +588,23 @@ def _assert_sandbox(p: Path) -> Path:
 
 
 def patch_urban_profile() -> None:
-    """修插件 urban 廓线的上游 bug（2026-11-18）。
+    """Fix the upstream bug in the plugin's urban profile (2026-11-18).
 
-    原实现（`InitWindField.getVerticalProfile` 的 urban 分支）：
+    Original implementation (urban branch of `InitWindField.getVerticalProfile`):
 
         pd.concat([within, above], ignore_index=True).reindex(pointHeightIndex)
 
-    `ignore_index=True` 先把索引换成 0..n-1，随后按**高度** reindex ⇒ 全 NaN，
-    最终 INSERT 出 `(1,nan)…`，H2 报 `Column "NAN" not found`（实测整任务失败）。
+    `ignore_index=True` first replaces the index with 0..n-1, then reindexes by **height**
+    ⇒ everything NaN, the INSERT finally writes `(1,nan)…` and H2 reports
+    `Column "NAN" not found` (measured: the whole task fails).
 
-    这里按同一套公式重算（保留高度索引），不改插件文件：
+    Here we recompute with the same formulas (keeping the height index) without touching
+    the plugin files:
       A = 9.6·λf
       V(H) = V_ref·ln((H−d)/z0) / ln(z_ref/z0)
-      z <  H：V = V(H)·exp[A·(z/H − 1)]
-      z ≥ H：V = V_ref·ln((z−d)/z0) / ln(z_ref/z0)（只保留大于冠层最大值的点）
-    其余廓线（power / user）完全交给原函数。
+      z <  H: V = V(H)·exp[A·(z/H − 1)]
+      z ≥ H: V = V_ref·ln((z−d)/z0) / ln(z_ref/z0) (only points above the canopy max are kept)
+    Other profiles (power / user) are delegated entirely to the original function.
     """
     try:
         import URock.InitWindField as _IW
@@ -648,16 +666,16 @@ def setup_env(tempo: Path) -> None:
 
 
 def patch_user_profile_interp() -> None:
-    """让 URock 的 user 廓线不再依赖 SciPy（2026-11-18）。
+    """Make URock's user profile independent of SciPy (2026-11-18).
 
-    背景：`InitWindField.getVerticalProfile()` 的 user 分支是
-    `Series.interpolate(method="polynomial", order=1)`。pandas 的 polynomial
-    分支**强制 import scipy**，而生产 venv 没装 SciPy ⇒ 自定义廓线一律
-    ImportError（实测：任务 338 s 后 EXIT=5）。
+    Background: the user branch of `InitWindField.getVerticalProfile()` is
+    `Series.interpolate(method="polynomial", order=1)`. pandas' polynomial branch
+    **force-imports scipy**, and the production venv has no SciPy ⇒ every custom
+    profile hits ImportError (measured: EXIT=5 after 338 s of the task).
 
-    做法：order=1 的多项式插值**就是线性插值**，所以只把这一个组合翻译成
-    pandas 自带的 `method="linear"`（不引入任何新依赖，也不改插件文件）。
-    其它 method 原样透传。
+    Approach: polynomial interpolation with order=1 **is linear interpolation**, so only
+    this one combination is translated into pandas' built-in `method="linear"` (adds no
+    new dependency and does not change the plugin files). Other methods pass through.
     """
     try:
         import pandas as _pd
@@ -679,19 +697,21 @@ def patch_user_profile_interp() -> None:
 
 
 def _apply_cap(buildings: Path, out_dir: Path, cap: float) -> Path:
-    """把建筑高度钳到 `cap`（运行时封顶），返回实际要喂给引擎的文件。
+    """Clamp building heights to `cap` (runtime capping); return the file actually fed to the engine.
 
-    为什么需要它
-    ------------
-    URock 的垂直计算域高度 = 最高建筑高度 + verticalExtend，而**封顶**原本只在
-    "准备计算域"时把 `height` 截断过一次。于是同一个域只能对应一个封顶值：
-    想让用户按请求选封顶，就必须在运行时先改高度。
+    Why this is needed
+    ------------------
+    URock's vertical domain height = tallest building height + verticalExtend, and the
+    **cap** used to be applied only once, truncating `height` while "preparing the domain".
+    So one domain can only correspond to one cap value: to let users pick a cap per request,
+    the heights must be changed at runtime first.
 
-    行为
-    ----
-    * `cap <= 0` → 不封顶，原样返回（零开销）
-    * 输入最高高度 ≤ cap → 原样返回（**不复制**，保证与旧行为逐位可比）
-    * 否则用 pyogrio 读入、`height = min(height, cap)`、写 `out_dir/_capped_buildings.fgb`
+    Behaviour
+    ---------
+    * `cap <= 0` → no capping, returned as is (zero overhead)
+    * input max height ≤ cap → returned as is (**no copy**, so results remain bit-comparable
+      with the old behaviour)
+    * otherwise read with pyogrio, `height = min(height, cap)`, write `out_dir/_capped_buildings.fgb`
     """
     if not cap or cap <= 0:
         return buildings
@@ -734,12 +754,12 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
         ref_height: float = 10.0,
         profile_type: str = "power",
         profile_file: str | None = None) -> dict:
-    # 【7.1-a】风廓线注入：块沿用全区粗糙度，使块与全区解**同一个数学问题**。
+    # 【7.1-a】wind profile injection: the block reuses the full-region roughness so the block and the full region solve **the same mathematical problem**.
     _roughness_override = dict(roughness) if roughness else None
     out_dir = _assert_sandbox(out_dir)
-    # ⚠️ 守卫：输入绝不能落在输出目录内 —— 下面会 rmtree 输出目录。
-    #    早期版本因此把刚裁好的块输入删掉，H2 报 "The following file does not exists"
-    #    （实测踩到一次）。
+    # ⚠️ Guard: the input must never live inside the output directory — the output
+    #    directory is rmtree'd below. An early version thus deleted the freshly cut block
+    #    input, and H2 reported "The following file does not exists" (hit once in practice).
     _b = buildings.resolve()
     _o = out_dir.resolve()
     if str(_b).lower().startswith(str(_o).lower()):
@@ -764,11 +784,14 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
             raise RuntimeError(f"自定义廓线文件不存在：{profile_file}")
         print(f"[halo_run] 自定义廓线：{profile_file}")
 
-    # 【2026-10-28】`--cap` 原来只写进元数据，**不参与计算**（真正的封顶发生在建域时
-    #   把 height 截断）。改成"运行时封顶"：把建筑高度先钳到 cap 再喂给引擎，
-    #   这样同一个计算域可以按请求选择封顶（也就顺带决定了垂直层数）。
-    #   · cap<=0 或输入本来就不超 ⇒ 直接用原文件（不复制、不改变任何行为）
-    #   · 否则写一份 `_capped_buildings.fgb` 到输出目录并用它
+    # 【2026-10-28】`--cap` used to be written into the metadata only and **took no part in
+    #   the computation** (the real capping truncated `height` while building the domain).
+    #   Changed to "runtime capping": clamp building heights to cap first, then feed the
+    #   engine, so one domain can choose its cap per request (which also decides the
+    #   vertical layer count).
+    #   · cap<=0, or the input does not exceed it ⇒ use the original file (no copy, no
+    #     behaviour change)
+    #   · otherwise write `_capped_buildings.fgb` into the output directory and use it
     buildings = _apply_cap(buildings, out_dir, cap)
 
     sys.path.insert(0, str(ENGINE_SRC))
@@ -780,14 +803,14 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
     GV.TEMPO_DIRECTORY = str(tempo)
     import URock.MainCalculation as MC
     import URock.WindSolver as WS
-    # 【2026-11-18】廓线补丁必须在 URock 可导入之后：
-    #   user 分支免 SciPy（polynomial→linear）
-    #   urban 分支修上游 bug（concat(ignore_index) 后全 NaN）
+    # 【2026-11-18】profile patches must come after URock is importable:
+    #   user branch without SciPy (polynomial→linear)
+    #   urban branch fixes the upstream bug (all NaN after concat(ignore_index))
     patch_user_profile_interp()
     patch_urban_profile()
 
-    # ---- 【A · §5 SQL 计时探针】`LIWANWIND_SQL_TRACE=1`（默认关）----
-    # 只在连库后把 `cursor.execute` 包一层计时，**引擎源码不改**。
+    # ---- 【A · §5 SQL timing probe】`LIWANWIND_SQL_TRACE=1` (off by default) ----
+    # Only wraps `cursor.execute` with a timing layer after connecting, **no engine source changes**.
     _sqltr = None
     if os.environ.get("LIWANWIND_SQL_TRACE", "0").strip() == "1":
         _sqltr = _SQLTrace()
@@ -803,14 +826,15 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
 
         _h2c.startH2gisInstance = _start_traced
 
-    # ---- 【I/O 通道基准】`LIWANWIND_BENCH_IO=1`（默认关，只量测不参与计算）----
-    #   问题：管线里"整表读回 Python"全走 jaydebeapi 逐行取值（实测约 **10 µs/值**、
-    #   **150~200 µs/行带几何**）。这里量同一张表三种读法的差距：
-    #     ① `SELECT *` + fetchall（现状）
-    #     ② 只读标量列 + fetchall（去掉几何）
-    #     ③ `CALL CSVWRITE(...)` 落 CSV + `pd.read_csv`（**批量通道**）
-    #   剂量：230,000 行 × (1 点几何 + 13 个 DOUBLE + 1 个 INTEGER)，
-    #   与 `point_Buildzone_WAKE`（229,530 行 × 14 列）同量级。
+    # ---- 【I/O channel benchmark】`LIWANWIND_BENCH_IO=1` (off by default; measurement only, no computation) ----
+    #   Problem: "read a whole table back into Python" in the pipeline goes through
+    #   jaydebeapi fetching row by row (measured ≈ **10 µs/value**, **150~200 µs/row with
+    #   geometry**). Here we measure the gap between three reads of the same table:
+    #     ① `SELECT *` + fetchall (status quo)
+    #     ② scalar columns only + fetchall (geometry dropped)
+    #     ③ `CALL CSVWRITE(...)` to CSV + `pd.read_csv` (**batch channel**)
+    #   Dose: 230,000 rows × (1 point geometry + 13 DOUBLE + 1 INTEGER), the same order of
+    #   magnitude as `point_Buildzone_WAKE` (229,530 rows × 14 columns).
     if os.environ.get("LIWANWIND_BENCH_IO", "0").strip() == "1":
         _bi_h2c = MC.H2gisConnection
         _bi_start = _bi_h2c.startH2gisInstance
@@ -825,22 +849,22 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
 
         _bi_h2c.startH2gisInstance = _start_bench
 
-    # ---- 【§12 计时探针】`LIWANWIND_STAGE_TRACE=1`（默认关）----
+    # ---- 【§12 timing probe】`LIWANWIND_STAGE_TRACE=1` (off by default) ----
     if os.environ.get("LIWANWIND_STAGE_TRACE", "0").strip() == "1":
         import URock.Obstacles as _OBS
         import URock.saveData as _SD
         _install_stage_trace(MC, _OBS, _SD)
 
-    # 【B1】安装网格原点对齐钩子（在引擎导入后由 main 之前完成）
+    # 【B1】install the grid-origin alignment hook (done after the engine import, before main)
     import URock.InitWindField as _IWF
     import URock.MainCalculation as _MC
-    # 【4.1-23】层数锁定：设 LIWANWIND_MAXHEIGHT 可强制所有块用同一 maxHeight
+    # 【4.1-23】layer lock: setting LIWANWIND_MAXHEIGHT forces every block to the same maxHeight
     _mho = os.environ.get("LIWANWIND_MAXHEIGHT")
     if _mho:
         _IWF.MAXHEIGHT_OVERRIDE = float(_mho)
         print(f"[halo_run] 层数锁定 maxHeight={_mho}")
     if small_grid:
-        # 【4.1-19】小网格：块只建子区域网格（省内存）
+        # 【4.1-19】small grid: the block builds only a subregion grid (saves memory)
         _IWF.SUBREGION_GRID_BOX = tuple(float(v) for v in small_grid[0])
         _MC.SUBREGION_GRID_BOX = tuple(float(v) for v in small_grid[0])
         if small_grid[1] is not None:
@@ -852,13 +876,13 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
         _MC.SUBREGION_GRID_BOX = None
         _MC.SUBREGION_GRID_RC_FROM = None
     if subregion:
-        # 【4.1-13】子区域求解限制（受控开关，不传则行为不变）
+        # 【4.1-13】subregion solve restriction (controlled switch; omitted ⇒ behaviour unchanged)
         _MC.SUBREGION_SOLVE_BOX = tuple(int(v) for v in subregion)
         print(f"[halo_run] 4.1-13 子区域求解窗 = {_MC.SUBREGION_SOLVE_BOX}")
     else:
         _MC.SUBREGION_SOLVE_BOX = None
     if env_box:
-        # 【B1'·方案A】直接指定包络盒 → 与全区逐格同位
+        # 【B1' · option A】specify the envelope box directly → cell-identical to the full region
         _IWF.GRID_ENVELOPE_BOX = tuple(float(v) for v in env_box)
         print(f"[halo_run] B1' 包络盒 = {_IWF.GRID_ENVELOPE_BOX}")
     if env_shift:
@@ -867,22 +891,22 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
 
     if grid_align:
         import URock.InitWindField as _IWF
-        _wox, _woy = float(grid_align["ox"]), float(grid_align["oy"])   # 全区原点
+        _wox, _woy = float(grid_align["ox"]), float(grid_align["oy"])   # full-region origin
         _mesh = float(grid_align["mesh"])
-        _wsx, _wsy = float(grid_align["sx"]), float(grid_align["sy"])   # 全区 OB_SNAP
-        _ox, _oy = float(grid_align["bx"]), float(grid_align["by"])     # 本块当前原点
+        _wsx, _wsy = float(grid_align["sx"]), float(grid_align["sy"])   # full-region OB_SNAP
+        _ox, _oy = float(grid_align["bx"]), float(grid_align["by"])     # current origin of this block
 
         def _snapfn(relx, rely, tgt=None):
-            """把本域包络 min 平移到 `tgt`（世界坐标，float64）。
+            """Translate this domain's envelope min to `tgt` (world coordinates, float64).
 
-            `createGrid` 的钩子会在拿到"本域包络 min"后调用本函数，
-            返回 (目标原点, 需要施加的平移)。因为
+            The `createGrid` hook calls this function once it has "this domain's envelope
+            min" and returns (target origin, translation to apply). Because
                 Origin = EnvelopeMin - OBSnap
-            所以把 EnvelopeMin 平移 d 后 Origin 也平移 d。
-            于是「要得到目标原点 T」等价于「把 EnvelopeMin 设为 T」
-            （只需保证函数内部不改变二者之差）。
-            这里直接返回 T 作为新包络 min 的**期望吸附结果**，
-            由调用侧计算实际平移。
+            translating EnvelopeMin by d also translates Origin by d.
+            So "to get target origin T" is equivalent to "set EnvelopeMin to T"
+            (just keep the difference between the two unchanged inside the function).
+            Here T is returned directly as the **expected snap result** of the new
+            envelope min; the caller computes the actual translation.
             """
             return ((relx, rely), (0.0, 0.0))
 
@@ -895,7 +919,7 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
     probe = {"solver_iterations": 0, "final_eps": None, "eps8": None}
 
     def _install_counter(name):
-        """给 `WS.<name>` 装一个计数包装（原核与【P1-4】平坦核都要装）。"""
+        """Install a counting wrapper on `WS.<name>` (needed for both the original core and the 【P1-4】 flat core)."""
         _orig = getattr(WS, name, None)
         if _orig is None:
             return
@@ -905,25 +929,27 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
                 probe["solver_iterations"] = int(_r[1])
                 _eh = np.asarray(_r[0], dtype=np.float64)
                 probe["eps8"] = [float(v) for v in _eh]
-                # 内核只保留前 8 轮 eps；末轮 eps 无法从这里拿到，
-                # 但 iterations_done 本身就能区分"收敛停止"与"撞上限"。
+                # The core keeps only the first 8 eps values; the last-round eps cannot be
+                # obtained here, but iterations_done alone distinguishes "stopped on
+                # convergence" from "hit the cap".
             except Exception:                                # noqa: BLE001
                 pass
             return _r
         setattr(WS, name, _counted)
 
-    # 【9-L1 · P1-4】平坦索引核是**另一个函数**，必须一并装计数
-    #   （否则 `LIWANWIND_FLAT_SOLVER=1` 时报"求解器轮数 0"）。
-    # 【W7-lite】`_solver_iterations_nocopy` 同理。
-    # 【W26】红黑 SOR 核 `_solver_iterations_redblack` 同理 —— 漏装会让
-    #   `halo_run.json` 里 `solver_iterations` 恒为 0（4 m/15 m 都踩过）。
+    # 【9-L1 · P1-4】the flat-index core is **another function**, it must be counted as well
+    #   (otherwise `LIWANWIND_FLAT_SOLVER=1` reports "solver iterations 0").
+    # 【W7-lite】same for `_solver_iterations_nocopy`.
+    # 【W26】same for the red-black SOR core `_solver_iterations_redblack` — missing it
+    #   leaves `solver_iterations` in `halo_run.json` at 0 (hit at both 4 m and 15 m).
     for _fn in ("_solver_iterations", "_solver_iterations_flat",
                 "_solver_iterations_nocopy", "_solver_iterations_redblack"):
         _install_counter(_fn)
 
-    # ---- 【阶段7】抓求解器最终速度场（绕过 FGB 的 float32 坐标精度）----
-    # 动机：产物 FGB 坐标是 float32 量级精度（eps=4 m @4m 网格），
-    # 无法用来做亚米级网格对齐。直接在内存里取 (u,v,w) 就能**逐格**比较。
+    # ---- 【stage 7】capture the solver's final velocity field (bypasses the FGB float32 coordinate precision) ----
+    # Motivation: artifact FGB coordinates have float32-level precision (eps=4 m @4m grid),
+    # unusable for sub-metre grid alignment. Taking (u,v,w) directly in memory allows
+    # **cell-by-cell** comparison.
     captured = {}
     orig_solver = WS.solver
 
@@ -963,7 +989,7 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
     elapsed = time.perf_counter() - t0
     if _sqltr is not None:
         _sqltr.dump()
-    # 【W33】D2L 通道汇总（只在 STAGE_TRACE=1 时打印；只读统计，不影响产物）
+    # 【W33】D2L channel summary (printed only when STAGE_TRACE=1; read-only stats, does not affect artifacts)
     try:
         import URock.io_plane as _iop
         if os.environ.get("LIWANWIND_STAGE_TRACE", "0").strip() == "1":
@@ -985,24 +1011,25 @@ def run(buildings: Path, out_dir: Path, res: float, dz: int, cap: float,
     except Exception:
         pass
 
-    # ---- 保存抓到的精确网格信息与速度场（阶段7 逐格对拍用）----
-    # 引擎侧记录的名字（引擎已恢复为"无这些记录"的状态，故通常为空 dict）
+    # ---- save the captured exact grid info and velocity field (for stage 7 per-cell comparison) ----
+    # Names recorded on the engine side (the engine has been restored to "no such records", so usually an empty dict)
     grid_meta = {}
     for k in ("GRID_ORIGIN_CORNER", "GRID_ORIGIN_00", "GRID_SHAPE", "GRID_MESH",
               "GRID_WIND_DIRECTION", "GRID_ROT_CENTER",
               "STUDY_ROUGHNESS", "STUDY_MAX_ZONE"):
         if hasattr(GV, k):
             grid_meta[k] = getattr(GV, k)
-    # 【B1】引擎侧 createGrid 现在会把精确网格元信息（float64）记到
-    #   GlobalVariables / InitWindField.GRID_META_CAPTURED，这里取出来写盘，
-    #   便于与全区逐格对齐（不再依赖 FGB 的 float32 坐标）。
+    # 【B1】engine-side createGrid now records exact grid meta info (float64) into
+    #   GlobalVariables / InitWindField.GRID_META_CAPTURED; it is taken out and written to
+    #   disk here so blocks can align cell-by-cell with the full region (no longer relying
+    #   on the FGB float32 coordinates).
     try:
         import URock.InitWindField as _IWF
         gm = getattr(_IWF, "GRID_META_CAPTURED", None) or \
              getattr(GV, "GRID_META_CAPTURED", None)
         if gm:
             grid_meta["GRID_META"] = gm
-            # B1'：确保 env_box 落盘（块复用它来与全区同源同格）
+            # B1': make sure env_box is persisted (blocks reuse it to share the full region's origin and grid)
             if "env_box" not in gm:
                 print("[halo_run] ⚠️ 元信息缺 env_box（引擎版本旧？）")
             (out_dir / "grid_meta.json").write_text(
@@ -1061,10 +1088,12 @@ def main() -> int:
     ap.add_argument("--ref-height", type=float, default=10.0,
                     help="风速参考高度（离地 m，默认 10）；幂律廓线取 V(z)=V_ref·(z/z_ref)^p")
     ap.add_argument("--zout", type=float, default=1.5)
-    # ---- 风廓线（2026-11-18 放开）----
-    #   power：幂律（默认，V(z)=V_ref·(z/z_ref)^p）
-    #   urban：城市冠层指数廓线（Cionco/MacDonald，低于平均楼高用指数、以上用对数）
-    #   user ：用户给定（无表头两列 CSV：高度,风速；**绝对风速，V_ref 不生效**）
+    # ---- wind profile (enabled 2026-11-18) ----
+    #   power: power law (default, V(z)=V_ref·(z/z_ref)^p)
+    #   urban: urban canopy exponential profile (Cionco/MacDonald; exponential below mean
+    #          building height, logarithmic above it)
+    #   user : user supplied (headerless two-column CSV: height,wind speed; **absolute wind
+    #          speed, V_ref has no effect**)
     ap.add_argument("--profile-type", default="power",
                     choices=("power", "urban", "user"))
     ap.add_argument("--profile-file", default=None,
@@ -1097,11 +1126,11 @@ def main() -> int:
         print(f"[halo_run] 找不到建筑图层：{bld}")
         return 2
 
-    # 建筑图层必须在**本工作区**内（引擎会往输出目录写，输入须可读且隔离）
+    # The building layer must be inside **this workspace** (the engine writes into the output directory, so the input must be readable and isolated)
     bld_sandbox = str(bld.resolve()).lower().startswith(
         str(SANDBOX.resolve()).lower())
     if not bld_sandbox:
-        # 允许读 app/work（只读），但先复制进沙箱，避免任何写回风险
+        # Reading app/work (read-only) is allowed, but copy it into the sandbox first so there is no write-back risk
         staged = RUNS / "_staged_buildings" / bld.name
         staged.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(bld, staged)

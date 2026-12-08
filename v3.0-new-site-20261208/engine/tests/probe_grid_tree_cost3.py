@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""复现 73.9 s 的**第三个假设：Python GC 停顿**。
+"""Reproduce the **third hypothesis for the 73.9 s: Python GC pauses**.
 
-已知：空进程里 `shapely.points` + `STRtree`（591,744 点）只需 **0.33 s**（服务器实测），
-但引擎进程里同样三步 **73.91 s**。本探针检验"进程里有大量 Python 对象时，
-创建 59 万个新对象会触发 gen2 全量回收 ⇒ 墙钟暴涨"这一假设：
+Known: in an empty process `shapely.points` + `STRtree` (591,744 points) needs only **0.33 s** (measured on the server),
+yet in the engine process the same three steps take **73.91 s**. This probe tests the hypothesis that "when the process holds a lot of Python objects,
+creating 590k new objects triggers a full gen2 collection ⇒ wall clock explodes":
 
-  A. 造一个"胖堆"（数百万个小对象，模拟引擎进程），**gc 开** ⇒ 计时
-  B. 同样胖堆，**gc 关**（`gc.disable()`）⇒ 计时
-  C. 同样胖堆，`gc.freeze()` 后 ⇒ 计时
+  A. Build a "fat heap" (millions of small objects, mimicking the engine process), **gc on** ⇒ time it
+  B. Same fat heap, **gc off** (`gc.disable()`) ⇒ time it
+  C. Same fat heap, after `gc.freeze()` ⇒ time it
 
-判定：A 显著慢、B/C 回到 ~0.3 s ⇒ 就是 GC 停顿（修法：热点段前后 freeze/disable，
-或减少对象数）。只读 grid_meta.json。
+Verdict: if A is clearly slow and B/C drop back to ~0.3 s ⇒ it is GC pauses (fix: freeze/disable around the hot section,
+or reduce the object count). Reads grid_meta.json only.
 """
 import gc
 import json
@@ -46,23 +46,23 @@ gx = np.array([ox + c * g["meshSize"] for c in range(int(g["nx"]))])
 gy = np.array([oy + r * g["meshSize"] for r in range(int(g["ny"]))])
 print(f"[probe3] 点数={gx.size*gy.size:,}")
 
-# 空堆基线
+# Empty-heap baseline
 _, d0 = timed(lambda: pair(gx, gy))
 print("[probe3] 空堆基线                    %6.2f s" % d0)
 
-# 造胖堆：4,000,000 个小对象（贴近引擎进程的容器数量级）
+# Build the fat heap: 4,000,000 small objects (close to the container count of the engine process)
 print("[probe3] 正在造胖堆（4M 小对象）…")
 BIG = [{"i": i, "s": str(i)[:6]} for i in range(4_000_000)]
 gc.collect()
 print("[probe3] 胖堆就绪，对象数=%s" % f"{len(gc.get_objects()):,}")
 
-# A：gc 开
+# A: gc on
 _a, da = timed(lambda: pair(gx, gy))
 print("[probe3] A 胖堆 + gc 开               %6.2f s" % da)
 del _a
 gc.collect()
 
-# B：gc 关
+# B: gc off
 gc.disable()
 _b, db = timed(lambda: pair(gx, gy))
 gc.enable()

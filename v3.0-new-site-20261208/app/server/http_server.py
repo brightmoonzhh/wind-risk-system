@@ -1,32 +1,33 @@
-"""荔湾区大风风险网站 · HTTP 服务（纯 Python 标准库，零第三方依赖）。
+"""Liwan District Wind Risk Website · HTTP service (pure Python standard library, zero third-party dependencies).
 
-为什么不用 FastAPI/Flask
-------------------------
-现场部署环境常常装不上 pip 包（代理、内网、磁盘、内存限制）。而这个服务的
-全部需求只是"几个 JSON 接口 + 静态文件 + 转发一次计算进程"，标准库完全够用。
-依赖越少，交付越可靠。唯一的外部依赖是 QGIS 自带的 GDAL/numpy/PIL —— 而
-它们是 URock 本来的前置条件，不算额外引入。
+Why not FastAPI/Flask
+---------------------
+Field deployment environments often fail to install pip packages (proxy, intranet, disk, memory
+limits). This service only needs "a few JSON endpoints + static files + forwarding one calculation
+process", which the standard library fully covers. Fewer dependencies, more reliable delivery. The
+only external dependencies are the GDAL/numpy/PIL bundled with QGIS — they are URock's original
+prerequisites, not extra additions.
 
-启动::
+Startup::
 
     set QGIS_PREFIX_PATH=D:\\RuanJian\\QGIS\\apps\\qgis
     python app\\server\\http_server.py
 
-接口一览
---------
-    GET  /                         前端页面
-    GET  /api/health               环境与域准备状态
-    GET  /api/domain               计算域元信息（面积/网格/单元数/范围）
-    POST /api/domain/prepare       首次准备计算域（凸包+裁边+高度封顶）
-    POST /api/jobs                 提交计算 {'wind_speed':.., 'wind_direction':..}
-    GET  /api/jobs                 最近任务列表
-    GET  /api/jobs/{id}            单个任务状态与进度
-    POST /api/jobs/{id}/cancel     取消任务（排队中→跳过；运行中→杀进程树）
-    GET  /api/results/{id}/image   分级着色 PNG
-    GET  /api/results/{id}/meta    结果元信息（范围、统计、分级占比）
-    GET  /api/results/{id}/legend  图例
-    GET  /api/results/{id}/sample?x=&y=   按投影坐标取点
-    GET  /api/results/{id}/vector  精简矢量风场（可选）
+Endpoints
+---------
+    GET  /                         frontend page
+    GET  /api/health               environment and domain preparation status
+    GET  /api/domain               compute domain metadata (area / grid / cell count / extent)
+    POST /api/domain/prepare       first-time compute domain preparation (convex hull + edge trim + height cap)
+    POST /api/jobs                 submit a calculation {'wind_speed':.., 'wind_direction':..}
+    GET  /api/jobs                 recent job list
+    GET  /api/jobs/{id}            single job status and progress
+    POST /api/jobs/{id}/cancel     cancel a job (queued → skip; running → kill the process tree)
+    GET  /api/results/{id}/image   level-colored PNG
+    GET  /api/results/{id}/meta    result metadata (extent, statistics, level shares)
+    GET  /api/results/{id}/legend  legend
+    GET  /api/results/{id}/sample?x=&y=   sample by projected coordinates
+    GET  /api/results/{id}/vector  simplified vector wind field (optional)
 """
 
 from __future__ import annotations
@@ -61,36 +62,38 @@ from server import estimate as _estimate      # noqa: E402
 
 WEB_DIR = APP_DIR / "web"
 
-# 不需要登录就能访问的接口（其余 /api/* 一律要会话 cookie）
+# Endpoints reachable without login (all other /api/* require a session cookie)
 _AUTH_PUBLIC = {"/api/session", "/api/login", "/api/logout"}
 
 # ===========================================================================
-# 访问控制：仅本机可访问
+# Access control: local machine only
 #
-# 设计目标（对应"这个网站只能我这台电脑私用"）：
-#   1. 只绑定回环地址 —— 局域网网卡根本不监听，外部连不上
-#   2. 拒绝非回环来源的连接 —— 双保险，万一绑定被改错也拦住
-#   3. 校验 Host 头 —— 防 DNS 重绑定（恶意网页把域名解析到 127.0.0.1，
-#      诱导你的浏览器去访问本机服务；绑回环挡不住这种"从你浏览器发起"的攻击）
+# Design goals (matching "this site is for private use on this machine only"):
+#   1. Bind loopback addresses only — the LAN interface never listens, nothing external can connect
+#   2. Reject non-loopback sources — belt and braces, catches a mis-set bind as well
+#   3. Validate the Host header — blocks DNS rebinding (a malicious page resolving a domain to
+#      127.0.0.1 to lure your browser into hitting the local service; a loopback bind cannot stop
+#      this "launched from your browser" attack)
 #
-# 为什么同时绑 127.0.0.1 和 ::1：
-#   实测这台机器上 localhost 优先解析到 IPv6 的 ::1（DNS 顺序是 verbatim，
-#   返回 [::1, 127.0.0.1]）。只绑 IPv4 会导致浏览器访问 localhost 打不开；
-#   只绑 0.0.0.0 则会让局域网也能访问。两个回环都绑才同时满足
-#   "只有本机能用" 和 "localhost 与 127.0.0.1 都能打开"。
+# Why bind both 127.0.0.1 and ::1:
+#   Measured on this machine, localhost resolves to IPv6 ::1 first (DNS order is verbatim,
+#   returning [::1, 127.0.0.1]). Binding IPv4 only makes localhost fail to open in the browser;
+#   binding 0.0.0.0 exposes the service to the LAN. Binding both loopbacks is the only way to get
+#   "only this machine can use it" together with "both localhost and 127.0.0.1 open".
 # ===========================================================================
 
 # ===========================================================================
-# 【S3 · 2026-10-27】提交限流 + 队列上限（"所有人可提交"必须防刷）
+# 【S3 · 2026-10-27】Submit rate limit + queue cap ("anyone can submit" must resist abuse)
 #
-# 背景：新站公网开放，任何人点一下"开始计算"就吃掉整机 24 核 ~11 min。
-# 规则（都可用环境变量调）：
-#   · LW_SUBMIT_WINDOW（默认 60 s）：同一 IP 两次提交的最小间隔
-#   · LW_QUEUE_MAX（默认 3）      ：排队上限，超了直接 429
-# 反代场景下优先取 X-Forwarded-For 的第一个地址（目前未上反代，留着备用）。
+# Background: the new site is public, one click on "start calculation" burns all 24 cores of
+# the machine for ~11 min.
+# Rules (all tunable via environment variables):
+#   · LW_SUBMIT_WINDOW (default 60 s): minimum interval between two submissions from one IP
+#   · LW_QUEUE_MAX (default 3)      : queue cap, anything beyond returns 429
+# Behind a reverse proxy the first X-Forwarded-For address wins (no proxy deployed yet, kept for later).
 # ===========================================================================
 _SUBMIT_RL: dict[str, float] = {}
-#: 【S3b】可按需 gzip 的 MIME（文本类产物）
+#: 【S3b】MIME types eligible for on-demand gzip (text-like artifacts)
 _COMPRESSIBLE_RE = re.compile(
     r"^(application/(json|geojson|x-ndjson)|text/|image/svg)", re.I)
 
@@ -105,16 +108,17 @@ def _accepts_gzip(accept_encoding: str | None) -> bool:
 
 
 def _estimate_params(body: dict) -> dict:
-    """解析并校验 分辨率/dz/封顶，返回估算结果（前端"预计时间"用）。
+    """Parse and validate resolution/dz/cap, returning the estimate (for the frontend "estimated time").
 
-    允许值（与前端滑杆一致）：
-        水平分辨率 **5–20 m（整数步进 1）**
-        垂直分辨率 **2–10 m（整数步进 1）**   —— 引擎入参 `--dz` 是 int
-        封顶高度 **90 m ~ 本区域最高建筑（步进 10 m）**
+    Allowed values (matching the frontend sliders):
+        horizontal resolution **5–20 m (integer step 1)**
+        vertical resolution **2–10 m (integer step 1)**   — engine argument `--dz` is an int
+        height cap **90 m ~ tallest building in the area (step 10 m)**
 
-    ⚠️ 封顶的"有效值"受**当前计算域**限制：域是按 `LW_HEIGHT_CAP`（现 150 m）建的，
-       请求更高时按 150 m 计算（要真正放开必须重建计算域，会让缓存全部失效）。
-       返回值里给 `cap_effective` 与 `cap_note`，前端据此提示。
+    ⚠️ The "effective" cap is bounded by the **current compute domain**: the domain is built with
+       `LW_HEIGHT_CAP` (currently 150 m), so higher requests are computed at 150 m (really raising
+       it requires rebuilding the domain, which invalidates every cache).
+       The return value carries `cap_effective` and `cap_note` for the frontend to surface.
     """
     def _num(key, default):
         v = body.get(key, None)
@@ -143,15 +147,16 @@ def _estimate_params(body: dict) -> dict:
     if not (90.0 <= cap <= cap_max):
         raise ValueError(f"封顶高度只支持 90~{cap_max:.0f} m（本区最高建筑）")
 
-    # 当前计算域的实际封顶：0/缺省 = 不封顶（域里保留真实高度）
+    # Effective cap of the current compute domain: 0/default = no cap (the domain keeps real heights)
     dom_cap = float(dom.get("height_cap") or 0.0)
     cap_eff = cap if dom_cap <= 0 else min(cap, dom_cap)
 
     plan_ref = dom.get("hull_cells") or dom.get("plan_cells") or None
     ref_res = dom.get("horizontal_res") or config.HORIZONTAL_RES
-    # 域可能是按别的 res 建的；规划格数按面积换算到 15 m 口径。
-    # ⚠️ 层数**不**从 domain.json 取：那里是 estimate_urock_shape（按默认封顶 150 推的 72 层），
-    #    而 estimate.py 里的 72 层是**实测**基准；两者数值相同但来源不同，别混用。
+    # The domain may be built at another res; convert the planning cell count by area to the 15 m basis.
+    # ⚠️ The layer count is **not** taken from domain.json: that value is estimate_urock_shape (72 layers
+    #    derived from the default 150 m cap), while the 72 layers in estimate.py are the **measured**
+    #    baseline; same number, different source — do not mix them.
     if plan_ref and abs(ref_res - 15.0) > 1e-9:
         plan_ref = int(round(plan_ref * (ref_res / 15.0) ** 2))
 
@@ -166,11 +171,11 @@ def _estimate_params(body: dict) -> dict:
 
 
 def _ensure_buildings_3d(force: bool = False) -> Path | None:
-    """确保 `config/buildings_3d.bld.json` 存在（前端 3D 视图用）。
+    """Ensure `config/buildings_3d.bld.json` exists (for the frontend 3D view).
 
-    · 幂等：文件在就直接返回；`force=True` 时重建；
-    · 依赖域产物 `config/domain_buildings.fgb`；域未准备时返回 None；
-    · 失败抛异常，由调用方决定记日志还是报错。
+    · Idempotent: returns directly if the file exists; rebuilt when `force=True`;
+    · Depends on the domain artifact `config/domain_buildings.fgb`; returns None if the domain is not prepared;
+    · Raises on failure; the caller decides whether to log or report.
     """
     bld = config.CONFIG_DIR / "buildings_3d"
     out = bld.with_suffix(".bld.json")
@@ -204,7 +209,7 @@ def _client_ip(handler) -> str:
 
 
 def _queue_snapshot(mgr) -> dict:
-    """排队/运行中的任务数 + 限流参数（给 /api/health 与 429 提示用）。"""
+    """Queued/running job counts + rate-limit parameters (for /api/health and 429 messages)."""
     queued = running = 0
     try:
         for j in mgr.list_recent(200):
@@ -226,7 +231,7 @@ def _queue_snapshot(mgr) -> dict:
 
 
 def _submit_guard(handler, mgr):
-    """None = 放行；否则返回"已发送的 429 响应"。"""
+    """None = allow; otherwise returns the already-sent 429 response."""
     snap = _queue_snapshot(mgr)
     if snap["queued"] >= QUEUE_MAX:
         return handler._error(
@@ -240,7 +245,7 @@ def _submit_guard(handler, mgr):
             429,
             f"提交太频繁：同一 IP 每 {int(SUBMIT_WINDOW)} s 只能提交 1 次"
             f"（还需等 {wait} s）")
-    # 顺手清理过期记录，避免字典无限增长
+    # Prune expired records so the dict does not grow without bound
     if len(_SUBMIT_RL) > 256:
         horizon = now - SUBMIT_WINDOW * 10
         for k in [k for k, v in _SUBMIT_RL.items() if v < horizon]:
@@ -248,7 +253,7 @@ def _submit_guard(handler, mgr):
     return None
 
 
-# 允许的 Host 头（含端口形式，比对时会剥掉端口）
+# Allowed Host headers (port forms included; the port is stripped when comparing)
 _HOST_ALLOW_BASE = {
     "127.0.0.1", "localhost", "::1",
     "0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001",
@@ -256,7 +261,7 @@ _HOST_ALLOW_BASE = {
 
 
 def _is_loopback_ip(host: str) -> bool:
-    """判断一个地址字符串是否为回环地址。"""
+    """Return whether an address string is a loopback address."""
     if not host:
         return False
     try:
@@ -266,11 +271,12 @@ def _is_loopback_ip(host: str) -> bool:
 
 
 def allowed_hosts() -> set[str]:
-    """本机允许的 Host 头集合（含本机主机名，方便用 http://<计算机名>:8077 访问）。
+    """Set of Host headers allowed on this machine (includes the host name, so http://<computer-name>:8077 works).
 
-    【新站 · 2026-10-27】新增 `LW_ALLOWED_HOSTS`（逗号/空格分隔）：
-    旧站只服务本机，公网部署后必须显式放行对外的域名/IP，否则一律 403。
-    未设置时行为与旧站**完全一致**（向后兼容）。
+    【New site · 2026-10-27】Added `LW_ALLOWED_HOSTS` (comma/space separated):
+    the old site served this machine only; after a public deployment the external domain/IP must be
+    allowed explicitly, otherwise everything is 403.
+    When unset, behaviour is **identical** to the old site (backward compatible).
     """
     hosts = set(_HOST_ALLOW_BASE)
     try:
@@ -289,29 +295,29 @@ def allowed_hosts() -> set[str]:
     return hosts
 
 
-# Host 头解析：RFC 3986 允许三种形式
-#   主机名 / IPv4        example.com:8080
-#   IPv6 字面量（带方括号） [::1]:8080
-# 方括号形式必须严格匹配到底，否则像 "[::1].evil.com" 这种会被误当成 ::1。
+# Host header parsing: RFC 3986 allows three forms
+#   hostname / IPv4          example.com:8080
+#   IPv6 literal (bracketed) [::1]:8080
+# The bracket form must match through the end, otherwise "[::1].evil.com" would be taken for ::1.
 _HOST_BRACKET_RE = re.compile(r"^\[([0-9A-Fa-f:.]+)\](?::(\d+))?$")
 _HOST_PLAIN_RE = re.compile(r"^([^:]+)(?::(\d+))?$")
 
 
 def _host_header_ok(value: str | None) -> bool:
-    """校验 Host 头是否指向本机。
+    """Validate that the Host header points at this machine.
 
-    注意解析要严格：早期版本用 `v[1:].split("]")[0]` 取方括号内容，
-    会把 `[::1].evil.com` 解析成 `::1` 从而**误放行** ——
-    而这正是 Host 校验要防的攻击方式。现在用正则严格要求整串匹配。
+    Parsing must be strict: an early version used `v[1:].split("]")[0]` to take the bracket contents,
+    which parsed `[::1].evil.com` as `::1` and **wrongly allowed** it — and that is exactly the
+    attack Host validation exists to stop. A regex now requires the whole string to match.
     """
     if not value:
-        # HTTP/1.0 或未带 Host：出于兼容放行（来源已被回环限制）
+        # HTTP/1.0 or no Host header: allowed for compatibility (the source is already loopback-restricted)
         return True
     v = value.strip().lower()
     if v.startswith("["):
         m = _HOST_BRACKET_RE.match(v)
         if not m:
-            return False                     # 方括号没闭合或后面还有东西
+            return False                     # bracket not closed, or trailing content
         host = m.group(1)
     else:
         m = _HOST_PLAIN_RE.match(v)
@@ -322,11 +328,11 @@ def _host_header_ok(value: str | None) -> bool:
 
 
 def loopback_bind_targets() -> list[tuple[int, str]]:
-    """返回可用的回环绑定目标 [(地址族, 地址), ...]。"""
+    """Return the available loopback bind targets [(address family, address), ...]."""
     targets: list[tuple[int, str]] = []
-    # IPv4 回环
+    # IPv4 loopback
     targets.append((socket.AF_INET, "127.0.0.1"))
-    # IPv6 回环（不是所有系统都启用，探测失败就跳过）
+    # IPv6 loopback (not enabled on every system; skip if probing fails)
     try:
         s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         try:
@@ -340,10 +346,10 @@ def loopback_bind_targets() -> list[tuple[int, str]]:
 
 
 class _V6Server(ThreadingHTTPServer):
-    """IPv6 回环上的 HTTP 服务。
+    """HTTP service on the IPv6 loopback.
 
-    必须关掉双栈（IPV6_V6ONLY=1），否则 ::1 的套接字会同时占用 IPv4 端口，
-    与另一个 127.0.0.1 的服务争抢，第二个绑定就会失败。
+    Dual stack must be off (IPV6_V6ONLY=1), otherwise the ::1 socket also occupies the IPv4 port,
+    competing with the other 127.0.0.1 service so that the second bind fails.
     """
     address_family = socket.AF_INET6
 
@@ -353,7 +359,7 @@ class _V6Server(ThreadingHTTPServer):
 
 
 def bind_servers(handler_cls, host: str, port: int) -> list[ThreadingHTTPServer]:
-    """按配置创建监听套接字。返回已绑定的 server 列表。"""
+    """Create the listening sockets per configuration. Returns the list of bound servers."""
     servers: list[ThreadingHTTPServer] = []
     try:
         if config.LOOPBACK_ONLY:
@@ -378,7 +384,7 @@ def bind_servers(handler_cls, host: str, port: int) -> list[ThreadingHTTPServer]
 
 
 def serve_forever(servers: list[ThreadingHTTPServer]) -> None:
-    """在后台线程中各启动一个 server，主线程等待中断。"""
+    """Start one server on each background thread; the main thread waits for an interrupt."""
     threads = []
     for srv in servers:
         t = threading.Thread(target=srv.serve_forever, name="http-serve",
@@ -401,7 +407,7 @@ def serve_forever(servers: list[ThreadingHTTPServer]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 计算域准备（可能耗时，用独立线程做一次）
+# Compute domain preparation (may be slow; done once on a dedicated thread)
 # ---------------------------------------------------------------------------
 _domain_state = {"ready": False, "running": False, "error": None, "info": None}
 _domain_lock = threading.Lock()
@@ -427,7 +433,7 @@ def _prepare_domain_blocking() -> dict:
         buildings=config.BUILDINGS_SHP,
         out_dir=config.CONFIG_DIR,
         height_field="height",
-        # 【2026-10-28】0 = 不封顶：把"封顶"留给每次请求的 --cap，域里保留真实高度
+        # 【2026-10-28】0 = no cap: leave capping to the per-request --cap, keep real heights in the domain
         height_cap=config.DOMAIN_CAP,
         hull_pad_m=config.HULL_PAD_M,
         horizontal_res=config.HORIZONTAL_RES,
@@ -473,16 +479,17 @@ def ensure_domain(blocking: bool = True) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# 结果访问
+# Result access
 # ---------------------------------------------------------------------------
 def _job_result_paths(job_id: str) -> dict:
-    """取任务的结果路径。若内存里没有（例如服务重启过），从磁盘恢复。
+    """Get the result paths of a job. Restores from disk when not in memory (e.g. after a restart).
 
-    为什么需要恢复：任务表在内存里，服务一重启就空了。但历史记录里的条目
-    仍然指向那些 job_id —— 如果不从磁盘恢复，点历史记录会报"任务不存在"。
-    磁盘上的 runs/<job_id>/job.json 与 result.json 是完整的事实来源。
+    Why restoration is needed: the job table lives in memory and is empty after every restart, but
+    history entries still point at those job_ids — without restoring from disk, clicking a history
+    entry reports "job does not exist". runs/<job_id>/job.json and result.json on disk are the
+    complete source of truth.
 
-    【2026-10-29】小区级精算（Tier-2）功能已整体删除，这里只认主库 runs/。
+    【2026-10-29】The block-level (Tier-2) mode has been removed entirely; only the main runs/ store counts here.
     """
     mgr = jobs.get_manager()
     job = mgr.get(job_id)
@@ -500,10 +507,10 @@ def _job_result_paths(job_id: str) -> dict:
 
 
 def _restore_job_from_disk(job_id: str):
-    """从 runs/<job_id>/ 或 work/derived/<job_id>/ 恢复一个已完成的任务。
+    """Restore a finished job from runs/<job_id>/ or work/derived/<job_id>/.
 
-    派生档（非 10 m/s 的线性缩放结果）落在 work/derived/，历史记录指向它们，
-    服务重启后点历史必须能打开（2026-11-04）。
+    Derived entries (linear scalings other than 10 m/s) land in work/derived/ and history points at
+    them, so clicking history must still open after a restart (2026-11-04).
     """
     run_dir = config.RUNS_DIR / job_id
     if not (run_dir / "job.json").exists():
@@ -548,7 +555,7 @@ def _restore_job_from_disk(job_id: str):
 
 
 def _render(job_id: str) -> tuple[Path, dict]:
-    """渲染 PNG 并返回 (png 路径, 统计)。带磁盘缓存。"""
+    """Render the PNG and return (png path, statistics). Disk-cached."""
     paths = _job_result_paths(job_id)
     if not paths:
         raise KeyError("任务不存在或未完成")
@@ -574,27 +581,27 @@ def _render(job_id: str) -> tuple[Path, dict]:
 
 
 # ---------------------------------------------------------------------------
-# 请求处理
+# Request handling
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "LiwanWindRisk/1.0"
 
-    # ------------------------------------------------------------- 工具
+    # ------------------------------------------------------------- Utilities
     def log_message(self, fmt, *args):                        # noqa: A003
         sys.stderr.write("[http] %s - %s\n" % (self.address_string(), fmt % args))
 
-    # --------------------------------------------------------- 访问控制
+    # --------------------------------------------------------- Access control
     def _access_check(self) -> bool:
-        """访问校验。返回 True 表示允许继续处理。
+        """Access check. Returns True to allow processing to continue.
 
-        三道检查：
-          1. （仅 `LOOPBACK_ONLY`）来源地址必须是回环地址
-          2. **Host 头必须在允许集里**（防 DNS 重绑定）
-          3. （仅 `LOOPBACK_ONLY`）绑定本身已限制在回环
+        Three checks:
+          1. (only with `LOOPBACK_ONLY`) the source address must be a loopback address
+          2. **the Host header must be in the allowed set** (DNS rebinding defense)
+          3. (only with `LOOPBACK_ONLY`) the bind itself is already restricted to loopback
 
-        【新站 · 2026-10-27】第 2 条改为**公网部署也生效**：
-        只要设置了 `LW_ALLOWED_HOSTS`，就按白名单校验 Host；未设置时
-        行为与旧站完全一致（回环模式下校验、全局监听模式下放行）。
+        【New site · 2026-10-27】Check 2 now **also applies to public deployments**:
+        as soon as `LW_ALLOWED_HOSTS` is set, Host is validated against that whitelist; when it is
+        unset, behaviour matches the old site exactly (validate in loopback mode, allow in all-interfaces mode).
         """
         if not config.LOOPBACK_ONLY and not os.environ.get("LW_ALLOWED_HOSTS", "").strip():
             return True
@@ -644,16 +651,16 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": message}, code, extra)
 
     def _static(self, rel: str) -> None:
-        """只服务 WEB_DIR 内的普通文件（2026-11-25 修目录穿越）。
+        """Serve only regular files inside WEB_DIR (2026-11-25 directory traversal fix).
 
-        修之前是 `self._file(WEB_DIR / rel)`：`/static/../../.env` 能直接读到
-        站点根下的 `.env`（含 AMap 安全密钥、登录密码）、`work/.session_key`
-        （令牌签名密钥，可伪造任意令牌）、源码与日志 —— 公网实测 200。
+        Before the fix this was `self._file(WEB_DIR / rel)`: `/static/../../.env` could read the `.env`
+        at the site root (AMap security code, login password), `work/.session_key` (the token signing
+        key, enough to forge any token), sources and logs — observed as HTTP 200 on the public deployment.
 
-        规则（宁可 404 不可越界）：
-          · 先按 URL 规则百分号解码，再把反斜杠当分隔符统一处理；
-          · 拒绝绝对路径、任何 `..` 段、任何以 `.` 开头的段（.env/.git/.session_key）；
-          · `resolve()` 后必须仍在 WEB_DIR 内（同时挡住符号链接逃逸）。
+        Rules (prefer 404 over escaping the root):
+          · percent-decode per URL rules first, then treat backslashes as separators uniformly;
+          · reject absolute paths, any `..` segment, and any segment starting with `.` (.env/.git/.session_key);
+          · after `resolve()` the path must still be inside WEB_DIR (also blocks symlink escapes).
         """
         from urllib.parse import unquote
         rel = unquote(rel).replace("\\", "/")
@@ -685,9 +692,9 @@ class Handler(BaseHTTPRequestHandler):
         if ctype is None:
             ctype = mimetypes.guess_type(str(path))[0] or \
                 "application/octet-stream"
-        # 【S3b · 2026-10-27】文本类产物（JSON/GeoJSON/JS/CSS）**按需 gzip**：
-        #   3D 建筑模型 3.7 MB、风场格网 4.4 MB —— 公网慢链路差 5~8 倍。
-        #   只对 >1 KB 且客户端声明支持 gzip 的响应启用；二进制不动。
+        # 【S3b · 2026-10-27】Text-like artifacts (JSON/GeoJSON/JS/CSS) are **gzipped on demand**:
+        #   3D building model 3.7 MB, wind-field grid 4.4 MB — 5~8x worse on slow public links.
+        #   Enabled only for responses >1 KB where the client advertises gzip; binaries untouched.
         raw = path.read_bytes()
         if (_accepts_gzip(self.headers.get("Accept-Encoding"))
                 and len(raw) > 1024 and _COMPRESSIBLE_RE.search(ctype)):
@@ -698,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(gz)))
                 self.send_header("Content-Encoding", "gzip")
-                self.send_header("Cache-Control", "no-store")   # ⚠️ 压缩分支以前漏了它
+                self.send_header("Cache-Control", "no-store")   # ⚠️ this branch used to miss it
                 self.send_header("Vary", "Accept-Encoding")
                 self.end_headers()
                 self.wfile.write(gz)
@@ -707,16 +714,16 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         self._send(200, raw, ctype)
 
-    # ------------------------------------------------------------- 路由
+    # ------------------------------------------------------------- Routing
     def _session_user(self) -> str | None:
-        """当前请求的登录用户；令牌有效**且**仍是配置里的那个账号才算数。
+        """Logged-in user of the current request; counts only if the token is valid **and** still the configured account.
 
-        令牌从 `Authorization: Bearer <token>` 取（前端只把它放在内存里，
-        刷新/关页就没了 —— 用户 2026-10-29 的要求）。另外留一个 `?t=` 兜底，
-        给那些没法自定义请求头的加载方式（将来若用 <img>/<a> 取数据）用。
+        The token comes from `Authorization: Bearer <token>` (the frontend keeps it in memory only, so it
+        is gone on refresh/close — user requirement 2026-10-29). A `?t=` fallback remains for loading
+        paths that cannot set custom headers (e.g. future <img>/<a> data fetches).
 
-        ⚠️ 为什么要和 `config.LOGIN_USER` 比：签名只证明"是我们签的"，
-        换了账号之后旧令牌若不比对还能继续用（2026-10-29 换过一次账号）。
+        ⚠️ Why compare against `config.LOGIN_USER`: the signature only proves "we signed it"; without the
+        comparison an old token keeps working after an account change (the account was changed once on 2026-10-29).
         """
         tok = ""
         auth = self.headers.get("Authorization") or ""
@@ -727,8 +734,8 @@ class Handler(BaseHTTPRequestHandler):
         if not tok:
             return None
         res = _auth.verify(config.SESSION_SECRET, tok)
-        # 【2026-11-25】多账号 + 改密失效：用户名必须仍存在且未停用，
-        #   令牌里的 pv 必须等于账号当前的口令版本。
+        # 【2026-11-25】Multiple accounts + password-change invalidation: the user name must still
+        #   exist and not be disabled, and the token's pv must equal the account's current password version.
         if res:
             user, pv = res
             if _auth.user_active(config.USERS_FILE, user, pv, config.LOGIN_USER):
@@ -736,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _require_admin(self) -> str | None:
-        """管理员身份校验：令牌有效且账号角色是 admin，返回用户名，否则 None。"""
+        """Admin check: token valid and the account role is admin; returns the user name, else None."""
         user = self._session_user()
         if not user:
             return None
@@ -748,11 +755,11 @@ class Handler(BaseHTTPRequestHandler):
         return user
 
     def _gate(self, path: str) -> bool:
-        """登录闸门：除白名单外的 `/api/*` 一律要求令牌。
+        """Login gate: every `/api/*` path outside the whitelist requires a token.
 
-        为什么静态资源放行：登录页自己就住在 `/`（index.html）与 `/static/*`，
-        不放行连登录框都加载不出来。数据接口全部要登录 —— 之前这个站在 :2000
-        上是裸的，谁都能提交计算。
+        Why static resources are exempt: the login page itself lives at `/` (index.html) and `/static/*`;
+        blocking them means the login form cannot even load. All data endpoints require login — this site
+        used to be bare on :2000 and anyone could submit calculations.
         """
         if not path.startswith("/api/"):
             return True
@@ -812,10 +819,10 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         qs = parse_qs(u.query)
 
-        # -------- 静态前端
+        # -------- static frontend
         if path in ("/", "/index.html"):
             return self._file(WEB_DIR / "index.html", "text/html; charset=utf-8")
-        # 管理员页面（2026-12-04）：静态 HTML，数据接口 /api/admin/* 另行校验角色
+        # Admin pages (2026-12-04): static HTML; the /api/admin/* data endpoints check the role separately
         if path in ("/admin", "/admin/", "/admin.html"):
             return self._file(WEB_DIR / "admin.html", "text/html; charset=utf-8")
         if path.startswith("/static/"):
@@ -823,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
 
-        # -------- 管理员接口（2026-12-04）：令牌 + role=admin 双重校验
+        # -------- admin endpoints (2026-12-04): token + role=admin double check
         if path == "/api/admin/users":
             if not self._require_admin():
                 return self._error(403, "需要管理员权限")
@@ -840,10 +847,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:                          # noqa: BLE001
                 return self._error(500, f"读取历史失败：{exc}")
             out = []
-            # 【2026-12-04】调用次数改为**按历史里真实的派生档数量**统计：
-            #   缓存里的 reuse 计数会被多条派生路径重复 +1（实测一次提交 +2），
-            #   用来展示会虚高；而"历史里有多少条从该参考档派生出来的记录"是
-            #   确定性的，删掉派生档时也会同步减少，和用户看到的列表一致。
+            # 【2026-12-04】Reuse count now uses **the real number of derived entries in history**:
+            #   the cached reuse counter is bumped once per derived path (measured +2 for a single
+            #   submission) and would overstate the figure; "how many history records derive from this
+            #   reference entry" is deterministic and shrinks as derived entries are deleted, matching
+            #   the list the user sees.
             derived_count = {}
             for it in items:
                 src = it.get("derived_from")
@@ -851,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
                     derived_count[src] = derived_count.get(src, 0) + 1
             for g in groups.values():
                 e = g["entries"][0] if g.get("entries") else {}
-                # 该组里的参考档 job_id（非派生）→ 汇总它们的派生数量
+                # Reference job_ids in this group (non-derived) → sum their derived counts
                 ref_ids = [str(x.get("job_id")) for x in (g.get("entries") or [])
                            if not x.get("derived_from")]
                 n_derived = sum(derived_count.get(rid, 0) for rid in ref_ids)
@@ -876,12 +884,12 @@ class Handler(BaseHTTPRequestHandler):
             out.sort(key=lambda r: -(float(r.get("last_used") or 0)))
             return self._json({"ok": True, "groups": out})
 
-        # -------- 健康检查
+        # -------- health check
         if path == "/api/health":
             mgr = jobs.get_manager()
-            # 【S3b】原来只读内存里的 `_domain_state`，服务重启后即便是"域已就绪"
-            #   也会报 `domain_ready: false`（磁盘上的 domain.json 是好的）。
-            #   这里加一次落盘回读，语义与 `/api/domain` 对齐。
+            # 【S3b】This used to read only the in-memory `_domain_state`, so after a restart it reported
+            #   `domain_ready: false` even when the domain was ready (the on-disk domain.json was fine).
+            #   A read-back from disk here realigns the semantics with `/api/domain`.
             dom = _domain_state["info"] or _load_existing_domain()
             return self._json({
                 "ok": True,
@@ -902,12 +910,12 @@ class Handler(BaseHTTPRequestHandler):
                 "max_concurrent_jobs": mgr.max_concurrent,
                 "qgis_prefix": config.QGIS_PREFIX,
                 "python": sys.executable,
-                # ---- 地图配置（Key 与安全密钥走环境变量，见 config.py）----
+                # ---- map configuration (key and security code come from env vars, see config.py) ----
                 "amap_key": config.AMAP_KEY,
                 "amap_security": config.AMAP_SECURITY_CODE,
                 "amap_configured": bool(config.AMAP_KEY),
                 "basemaps": config.basemaps(),
-                # ---- 【S3】队列与限流（供前端/运维看负载）----
+                # ---- 【S3】queue and rate limiting (for frontend/ops load visibility) ----
                 "queue": _queue_snapshot(mgr),
             })
 
@@ -922,8 +930,8 @@ class Handler(BaseHTTPRequestHandler):
             info = dict(dom)
             if "bounds_wgs84" not in info:
                 info["bounds_wgs84"] = _bounds_from_domain(info)
-            # feasible 随当前可用内存变化，这里**实时**重算，
-            # 口径与 urock_runner 的内存预检完全一致（预计峰值 + 1 GiB 余量）。
+            # feasible varies with currently available memory, so it is recomputed **live** here,
+            # with exactly the same rule as the urock_runner memory pre-check (estimated peak + 1 GiB headroom).
             try:
                 est = config.estimate_urock_shape(info.get("plan_cells", 0))
                 avail = config.available_ram_gb()
@@ -935,7 +943,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ready": True, "domain": info})
 
         if path == "/api/domain/buildings":
-            # 建筑 3D 模型（**WGS84** 坐标；用高德底图时由前端换算成 GCJ-02）
+            # 3D building model (**WGS84** coordinates; converted to GCJ-02 by the frontend for an AMap basemap)
             try:
                 p = _ensure_buildings_3d()
             except Exception as exc:                          # noqa: BLE001
@@ -945,17 +953,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, "建筑模型不存在（计算域还没准备？）")
             return self._file(p, "application/json; charset=utf-8")
 
-        # -------- 历史记录
+        # -------- history
         if path == "/api/history":
             try:
                 items = jobs.get_history().list()
             except Exception as exc:                          # noqa: BLE001
                 traceback.print_exc()
                 return self._error(500, f"读取历史失败：{exc}")
-            # 【2026-12-01】历史不再按条数截断，max 置空（保留字段兼容旧前端）
+            # 【2026-12-01】History is no longer truncated by count; max is null (field kept for older frontends)
             return self._json({"items": items, "max": None})
 
-        # -------- 存储状态（2026-12-01：给运维/前端看预算与用量）
+        # -------- storage status (2026-12-01: budget and usage for ops/frontend)
         if path == "/api/storage":
             try:
                 r = jobs.get_reclaimer()
@@ -979,18 +987,18 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 return self._error(500, f"读取存储状态失败：{exc}")
 
-        # -------- 登录状态（登录页与自动登录都靠它）
+        # -------- login status (the login page and auto-login rely on it)
         if path == "/api/session":
             user = self._session_user()
             return self._json({"authenticated": bool(user), "user": user,
                                "bypass": config.LOGIN_BYPASS})
 
-        # -------- 任务
+        # -------- jobs
         if path == "/api/jobs":
             mgr = jobs.get_manager()
             return self._json({
-                # 用 view() 而不是 to_dict()：派生档（非 10 m/s）要把等待中
-                # 参考档的进度接过来，否则前端进度条一直是 0（见 jobs.view）
+                # view() rather than to_dict(): derived entries (not 10 m/s) must inherit the progress of the
+                # pending reference entry, otherwise the frontend progress bar stays at 0 (see jobs.view)
                 "jobs": [mgr.view(j) for j in mgr.list_recent(50)],
             })
 
@@ -999,15 +1007,15 @@ class Handler(BaseHTTPRequestHandler):
             jid = m.group(1)
             job = jobs.get_manager().get(jid)
             if job is None:
-                # 服务重启后内存里没有，尝试从磁盘恢复（历史记录依赖这个）
+                # Not in memory after a restart; try restoring from disk (history depends on this)
                 job = _restore_job_from_disk(jid)
             if not job:
                 return self._error(404, "任务不存在")
-            d = jobs.get_manager().view(job)      # 派生档进度跟随参考档
+            d = jobs.get_manager().view(job)      # derived entries follow the reference entry's progress
             d["log_tail"] = job.log_tail[-25:]
             return self._json(d)
 
-        # -------- 结果
+        # -------- results
         m = re.fullmatch(
             r"/api/results/([0-9a-f]+)/"
             r"(image|meta|legend|vector|sample|grid|gridmeta|gridpng|buildings)",
@@ -1020,8 +1028,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(png, "image/png")
 
             if kind == "gridpng":
-                # 后端渲染的格子图：一个格子一个像素。
-                # 前端用 <img> 显示（浏览器原生渲染，不存在画不出来的问题）。
+                # Backend-rendered cell image: one cell per pixel.
+                # The frontend shows it with <img> (native browser rendering, no drawing failures).
                 meta = _ensure_grid(job_id)
                 if not meta:
                     return self._error(404, "格子数据不存在")
@@ -1041,8 +1049,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(png, "image/png")
 
             if kind == "grid":
-                # 注意：这是模块级函数，不是 Handler 的方法。
-                # 写成 self._serve_grid_blob(...) 会抛 AttributeError。
+                # Note: this is a module-level function, not a Handler method.
+                # Writing self._serve_grid_blob(...) raises AttributeError.
                 return _serve_grid_blob(self, job_id)
 
             if kind == "gridmeta":
@@ -1055,8 +1063,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(meta)
 
             if kind == "buildings":
-                # 建筑 3D 模型与风况无关，是计算域级产物而不是任务级产物。
-                # 这里保留路由以兼容前端旧调用；实际由 /api/domain/buildings 提供。
+                # The 3D building model does not depend on wind conditions; it is a domain-level artifact,
+                # not a job-level one. The route is kept for older frontend calls; /api/domain/buildings serves it.
                 p = config.CONFIG_DIR / "buildings_3d.bld.json"
                 if not p.exists():
                     return self._error(404, "建筑 3D 模型尚未生成")
@@ -1082,7 +1090,7 @@ class Handler(BaseHTTPRequestHandler):
                     "height_cap": job.height_cap,
                     "output_height": job.output_height,
                     "gust_factor": config.GUST_FACTOR,
-                    # 【2026-10-28】分辨率可选后，前端"每个方格 = ? m"要跟着本次结果走
+                    # 【2026-10-28】now that resolution is selectable, the frontend "each cell = ? m" must follow this result
                     "cell_size_m": job.horizontal_res,
                     "bounds_wgs84": bounds,
                     "stats": summary,
@@ -1110,9 +1118,9 @@ class Handler(BaseHTTPRequestHandler):
                 paths = _job_result_paths(job_id)
                 if not paths:
                     return self._error(404, "任务未完成")
-                # 两种用法：
-                #   ?i=&j=      按网格下标（前端悬停用，快）
-                #   ?x=&y=      按投影坐标（保留兼容）
+                # Two uses:
+                #   ?i=&j=      by grid index (frontend hover, fast)
+                #   ?x=&y=      by projected coordinates (kept for compatibility)
                 if "i" in qs and "j" in qs:
                     try:
                         gi = int(float(qs["i"][0]))
@@ -1145,23 +1153,23 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = u.path
 
-        # -------- 登录 / 登出
+        # -------- login / logout
         if path == "/api/login":
             body = self._read_json()
             user = str(body.get("user") or "").strip()
             pw = str(body.get("password") or "")
             ip = _client_ip(self)
-            # 【2026-12-04】入口互斥：用户入口只收用户，管理员入口只收管理员
+            # 【2026-12-04】Mutually exclusive entries: the user entry accepts only users, the admin entry only admins
             mode = str(body.get("mode") or "user").lower()
             if mode not in ("user", "admin"):
                 mode = "user"
 
             if config.LOGIN_BYPASS:
-                # 免密模式（2026-10-29 用户要求）：不校验账号密码，点一下就进。
-                # 【2026-11-25】多账号后不能再固定用 config.LOGIN_USER：
-                #   users.json 里没有这个键 ⇒ 签出来的令牌会被 _session_user 判无效。
-                #   改为取第一个未停用的账号；实在没有才退回配置账号。
-                # 【2026-12-04】按入口挑同角色的账号，否则入口互斥会把免密登录挡掉
+                # Passwordless mode (user request 2026-10-29): no credential check, one click gets in.
+                # 【2026-11-25】With multiple accounts, config.LOGIN_USER can no longer be hardcoded:
+                #   if users.json has no such key ⇒ the issued token is rejected by _session_user.
+                #   Use the first enabled account instead; fall back to the configured account only if none.
+                # 【2026-12-04】Pick an account of the same role as the entry, otherwise entry exclusivity blocks passwordless login
                 users = (_auth.load_users(config.USERS_FILE).get("users") or {})
                 active = [u for u, r in users.items()
                           if isinstance(r, dict) and not r.get("disabled")
@@ -1188,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
             _users = (_auth.load_users(config.USERS_FILE).get("users") or {})
             _rec = _users.get(user)
             _role = str((_rec or {}).get("role") or "user")
-            # 【2026-12-04】入口互斥：管理员只能从管理员入口进，用户只能从用户入口进
+            # 【2026-12-04】Mutually exclusive entries: admins enter via the admin entry only, users via the user entry only
             if mode == "admin" and _role != "admin":
                 _auth.clear_failures(ip)
                 return self._error(403, "该账号不是管理员，请从「用户登录」进入")
@@ -1198,23 +1206,23 @@ class Handler(BaseHTTPRequestHandler):
             _pv = int(_rec.get("pv", 0)) if isinstance(_rec, dict) else 0
             token = _auth.issue(config.SESSION_SECRET, user, config.SESSION_TTL_S,
                                 pv=_pv)
-            # 令牌放在**响应体**里，由前端存内存；同时清掉历史上发过的 cookie，
-            # 免得老浏览器还带着 lw_sess（2026-10-29 之前是 cookie 方案）。
+            # The token goes in the **response body** and the frontend keeps it in memory; any cookie issued
+            # historically is cleared so old browsers stop sending lw_sess (cookie scheme before 2026-10-29).
             return self._json(
                 {"ok": True, "user": user, "token": token,
-                 # 角色决定前端登录后去哪儿：admin → /admin，user → 原站点
+                 # The role decides where the frontend goes after login: admin → /admin, user → the main site
                  "role": _role,
                  "bypass": config.LOGIN_BYPASS},
                 extra={"Set-Cookie": _auth.clear_cookie_header()})
 
-        # -------- 管理员：账号管理（2026-12-04）
+        # -------- admin: account management (2026-12-04)
         if path == "/api/admin/users":
             me = self._require_admin()
             if not me:
                 return self._error(403, "需要管理员权限")
             body = self._read_json()
             name = str(body.get("user") or "").strip()
-            # 【2026-12-04】管理员只能建"用户"账号：角色写死 user，忽略请求里的 role
+            # 【2026-12-04】Admins can only create "user" accounts: the role is hardcoded to user, any role in the request is ignored
             ok, msg = _auth.create_user(config.USERS_FILE, name,
                                         str(body.get("password") or ""),
                                         "user")
@@ -1229,7 +1237,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(403, "需要管理员权限")
             body = self._read_json()
             target = str(body.get("user") or "").strip()
-            # 【2026-12-04】管理员账号之间互不可改；**自己**的账号名与密码可以改
+            # 【2026-12-04】Admin accounts cannot modify each other; one's **own** user name and password can change
             if _auth.role_of(config.USERS_FILE, target) == "admin" and target != me:
                 return self._error(400, "不能修改其他管理员账号（只能修改用户账号）")
             new_user = (str(body.get("new_user")).strip()
@@ -1253,7 +1261,7 @@ class Handler(BaseHTTPRequestHandler):
             target = str(body.get("user") or "").strip()
             if target == me:
                 return self._error(400, "不能删除当前登录的管理员账号")
-            # 【2026-12-04】管理员账号不能被删（只能删用户账号）
+            # 【2026-12-04】Admin accounts cannot be deleted (only user accounts)
             if _auth.role_of(config.USERS_FILE, target) == "admin":
                 return self._error(400, "管理员账号不能删除（只能删除用户账号）")
             ok, msg = _auth.delete_user(config.USERS_FILE, target)
@@ -1262,7 +1270,7 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[admin] {me} 删除账号 {target!r}", flush=True)
             return self._json({"ok": True, "message": msg})
 
-        # -------- 管理员：历史记录（参考档）管理
+        # -------- admin: history (reference entries) management
         if path == "/api/admin/history/delete":
             me = self._require_admin()
             if not me:
@@ -1275,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
             rc = jobs.get_reclaimer()
             items = hist.list()
             groups = rc.groups(items)
-            # 目标集合 + 所有派生档（derived_from 指向被删集合，递归）
+            # Target set + all derived entries (derived_from points into the deleted set; recursive)
             targets = set(ids)
             changed = True
             while changed:
@@ -1285,7 +1293,7 @@ class Handler(BaseHTTPRequestHandler):
                     if jid and jid not in targets and it.get("derived_from") in targets:
                         targets.add(jid)
                         changed = True
-            # 逐组删除（组内包含目标或派生档的都删）
+            # Delete group by group (any group containing a target or a derived entry is deleted)
             freed = 0
             removed_dirs = []
             for g in groups.values():
@@ -1300,11 +1308,11 @@ class Handler(BaseHTTPRequestHandler):
                                "freed_bytes": freed, "dirs": removed_dirs})
 
         if path == "/api/logout":
-            # 令牌无状态、只在客户端内存里 —— 服务端只负责把可能的旧 cookie 清掉
+            # Tokens are stateless and live only in client memory — the server just clears any stale cookie
             return self._json({"ok": True},
                               extra={"Set-Cookie": _auth.clear_cookie_header()})
 
-        # -------- 自助改密（2026-11-25）：需要登录；改完旧令牌全部失效
+        # -------- self-service password change (2026-11-25): login required; all old tokens become invalid
         if path == "/api/password":
             user = self._session_user()
             if not user:
@@ -1318,7 +1326,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(429, f"尝试次数过多，请 {wait} 秒后再试")
             ok, msg, pv = _auth.change_password(config.USERS_FILE, user, old_pw, new_pw)
             if not ok:
-                # 猜旧密码与猜登录密码同等敏感，共用同一套失败计数
+                # Guessing the old password is as sensitive as guessing the login password; shared failure counter
                 if msg == "旧密码不正确":
                     _auth.note_failure(ip)
                 return self._error(400, msg)
@@ -1329,7 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "user": user, "token": token,
                                "note": "其它页面的登录已失效，需要重新登录"})
 
-        # -------- 参数估算（前端"预计时间"用；不建任务、不改状态）
+        # -------- parameter estimate (for the frontend "estimated time"; creates no job, changes no state)
         if path == "/api/estimate":
             body = self._read_json()
             try:
@@ -1346,7 +1354,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "items": []})
 
         if path == "/api/domain/prepare":
-            # 【公开版】本仓库不附带建筑数据：缺数据时给明确提示，而不是抛 GDAL 异常
+            # 【Public edition】This repository ships no building data: report it clearly instead of raising a GDAL error
             if not config.BUILDINGS_SHP.exists():
                 return self._error(409,
                     "本仓库是公开代码版，不含城市建筑/树木数据（data/LIWANbuilding、data/LIWANtree）。"
@@ -1357,9 +1365,9 @@ class Handler(BaseHTTPRequestHandler):
             if "bounds_wgs84" not in info:
                 info = dict(info)
                 info["bounds_wgs84"] = _bounds_from_domain(info)
-            # 【S3b · 2026-10-27】域准备完就顺手把 **3D 建筑模型**生成好
-            #   （18,835 个体块 / 3.7 MB，实测量级 1~2 s）。
-            #   这样前端第一次切到 3D 视图不用等懒生成；失败只记日志，不影响域。
+            # 【S3b · 2026-10-27】Build the **3D building model** right after the domain is prepared
+            #   (18,835 blocks / 3.7 MB, measured 1~2 s).
+            #   The first switch to the 3D view then needs no lazy build; failures are only logged and do not affect the domain.
             try:
                 b3d = _ensure_buildings_3d()
                 info = dict(info)
@@ -1374,8 +1382,8 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             mgr = jobs.get_manager()
             job_id = m.group(1)
-            # 内存里没有（例如服务重启过）时先看一眼磁盘：
-            # 否则会把"已完成的老任务"误报成"任务不存在"。
+            # If it is not in memory (e.g. after a restart), check disk first:
+            # otherwise a "finished old job" is misreported as "job does not exist".
             if mgr.get(job_id) is None:
                 _restore_job_from_disk(job_id)
             ok, msg = mgr.cancel(job_id)
@@ -1411,11 +1419,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "wind_speed 需在 0–80 m/s 之间")
             direction %= 360.0
 
-            # ---- 【2026-11-12】风速参考高度放开给用户（原来固定 10 m）----
-            #   引擎侧对应 z_ref：幂律廓线 V(z) = V_ref·(z/z_ref)^p，
-            #   参考高度变了，同一 V_ref 下 1.5 m 处的风速随之改变。
-            #   范围 0.5–500 m：低于 0.5 m 没有物理意义，高于 500 m 已超出本区建筑与
-            #   常用观测高度，且幂律外推误差大。
+            # ---- 【2026-11-12】Wind reference height exposed to users (was hardcoded to 10 m) ----
+            #   Engine-side this maps to z_ref: power-law profile V(z) = V_ref·(z/z_ref)^p,
+            #   so with the same V_ref the wind speed at 1.5 m changes with the reference height.
+            #   Range 0.5–500 m: below 0.5 m is unphysical; above 500 m exceeds local buildings and
+            #   common observation heights, and power-law extrapolation error grows large.
             try:
                 ref_h = float(body.get("ref_wind_height",
                                        config.REF_WIND_HEIGHT)
@@ -1425,10 +1433,10 @@ class Handler(BaseHTTPRequestHandler):
             if not (0.5 <= ref_h <= 500):
                 return self._error(400, "风速参考高度需在 0.5–500 m 之间")
 
-            # ---- 【2026-11-18】风廓线：power（默认）/ urban / user ----
-            #   power：V(z)=V_ref·(z/z_ref)^p（p 由建筑密度算）
-            #   urban：城市冠层指数廓线（低于平均楼高指数、以上对数）
-            #   user ：用户给的表（高度, 风速）——**绝对风速，输入风速不生效**
+            # ---- 【2026-11-18】Wind profile: power (default) / urban / user ----
+            #   power: V(z)=V_ref·(z/z_ref)^p (p derived from building density)
+            #   urban: urban canopy exponential profile (exponential below mean building height, logarithmic above)
+            #   user : user-supplied table (height, wind speed) — **absolute speeds, the input wind speed has no effect**
             profile_type = str(body.get("profile_type") or "power").lower()
             if profile_type not in ("power", "urban", "user"):
                 return self._error(400, "profile_type 只能是 power / urban / user")
@@ -1461,21 +1469,21 @@ class Handler(BaseHTTPRequestHandler):
             if not (_domain_state["info"] or _load_existing_domain()):
                 return self._error(409, "计算域尚未准备，请先调用 /api/domain/prepare")
 
-            # ---- 【2026-10-28】分辨率 / dz / 封顶 由前端传入（原来写死 config）----
+            # ---- 【2026-10-28】resolution / dz / cap come from the frontend (previously hardcoded in config) ----
             est = None
             try:
                 est = _estimate_params(body)
             except ValueError as exc:
                 return self._error(400, str(exc))
-            # 【2026-10-28】按用户要求**取消"超限禁止提交"**：
-            # 以前超过内存/耗时上限直接 409 挡掉；现在照常提交，
-            # 超限信息随 estimate.warn 返回给前端做橙色提醒（不拦）。
+            # 【2026-10-28】Per user request, **"over-limit submission forbidden" is removed**:
+            # previously exceeding the memory/time limits returned 409 immediately; now the job is submitted anyway
+            # and the over-limit information comes back via estimate.warn for an orange frontend warning (not blocking).
             if est.get("reason"):
                 print(f"[submit] ⚠️ 超出建议上限但不拦：{est['reason']}", flush=True)
 
             mgr = jobs.get_manager()
 
-            # ---- 【S3】队列上限 + 每 IP 提交限流（"所有人可提交"必须防刷）----
+            # ---- 【S3】queue cap + per-IP submit rate limit ("anyone can submit" must resist abuse) ----
             _deny = _submit_guard(self, mgr)
             if _deny is not None:
                 return _deny
@@ -1492,7 +1500,7 @@ class Handler(BaseHTTPRequestHandler):
                     force=bool(body.get("force")),
                 )
             except storage.StorageError as exc:
-                # 【2026-12-01】空间不足且清理后仍不够 → 507，不启动计算
+                # 【2026-12-01】Not enough space even after cleanup → 507, do not start the calculation
                 print(f"[submit] 空间不足，拒绝提交：{exc}", flush=True)
                 return self._json({"error": str(exc), "storage": exc.detail}, 507)
             _SUBMIT_RL[_client_ip(self)] = time.time()
@@ -1502,13 +1510,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _grid_paths(job) -> tuple[Path, Path]:
-    """返回 (grd 二进制, grd.json 元信息) 的路径。"""
+    """Return the paths of (grd binary, grd.json metadata)."""
     base = Path(job.run_dir) / "viz" / "grid"
     return base.with_suffix(".grd"), base.with_suffix(".grd.json")
 
 
 def _ensure_grid(job_id: str) -> dict | None:
-    """确保格子数据存在且为当前格式版本；不满足则重新生成。"""
+    """Ensure the cell data exists and is the current format version; regenerate otherwise."""
     paths = _job_result_paths(job_id)
     if not paths:
         return None
@@ -1517,8 +1525,8 @@ def _ensure_grid(job_id: str) -> dict | None:
 
     need_build = not (grd.exists() and meta_p.exists())
     if not need_build:
-        # ⚠️ 版本检查：只看文件是否存在是不够的 —— 代码升级后旧缓存会缺字段，
-        #    必须比对格式版本号，不匹配就重新生成。
+        # ⚠️ Version check: checking file existence alone is not enough — after a code upgrade old
+        #    caches lack fields, so the format version must be compared and stale data regenerated.
         try:
             cur = json.loads(meta_p.read_text(encoding="utf-8"))
             if cur.get("grid_format_version") != gdal_ops.GRID_FORMAT_VERSION:
@@ -1530,7 +1538,7 @@ def _ensure_grid(job_id: str) -> dict | None:
         hws = paths.get("hws_tif")
         if not hws:
             return None
-        # 建筑文件固定用主库 config/（2026-10-29 精算域已删除，没有第二套域）
+        # The building file always uses the main config/ store (the Tier-2 domain was removed on 2026-10-29)
         bld = config.CONFIG_DIR / "domain_buildings.fgb"
         try:
             gdal_ops.export_cell_grid(
@@ -1549,10 +1557,10 @@ def _ensure_grid(job_id: str) -> dict | None:
 
 
 def _serve_grid_blob(handler, job_id: str) -> None:
-    """发送格子二进制数据（Float32 小端，行优先）。
+    """Send the cell binary data (Float32 little-endian, row-major).
 
-    用二进制而不是 JSON：578k 个格子写 JSON 有 10 MB+，二进制只有 2.2 MB。
-    第一个参数是 Handler 实例（模块级函数，不在类里）。
+    Binary instead of JSON: 578k cells as JSON would be 10 MB+, the binary is only 2.2 MB.
+    The first argument is a Handler instance (module-level function, not in the class).
     """
     paths = _job_result_paths(job_id)
     if not paths:
@@ -1566,10 +1574,10 @@ def _serve_grid_blob(handler, job_id: str) -> None:
 
 
 def _grid_cache():
-    """格子二进制的单槽缓存（按路径 + 修改时间失效）。
+    """Single-slot cache for the cell binary (invalidated by path + mtime).
 
-    悬停时按网格下标取值需要读 2.2 MB 的二进制。每次请求都重读会让
-    鼠标移动明显卡顿，所以缓存一份。
+    Sampling a cell by grid index on hover needs to read a 2.2 MB binary. Re-reading it on every
+    request makes mouse movement visibly stutter, so one copy is cached.
     """
     return _GRID_CACHE
 
@@ -1578,7 +1586,7 @@ _GRID_CACHE: dict = {"key": None, "arr": None}
 
 
 def sample_grid_cell(job_id: str, i: int, j: int) -> dict | None:
-    """按网格下标取某一格的阵风风速（返回 None 表示该格无数据）。"""
+    """Return the gust wind speed of one cell by grid index (None means no data in that cell)."""
     import numpy as _np
 
     paths = _job_result_paths(job_id)
@@ -1606,7 +1614,7 @@ def sample_grid_cell(job_id: str, i: int, j: int) -> dict | None:
         return None
 
     v = float(arr[j * W + i])
-    if not (v == v) or v <= 0:          # NaN 或 0（建筑内/未解算）
+    if not (v == v) or v <= 0:          # NaN or 0 (inside a building / not solved)
         return {"i": i, "j": j, "hws": None}
     gf = config.GUST_FACTOR
     lv, nm, col = config.risk_level(v * gf)
@@ -1619,7 +1627,7 @@ def sample_grid_cell(job_id: str, i: int, j: int) -> dict | None:
 
 
 def _bounds_from_domain(info: dict) -> list[list[float]]:
-    """把投影坐标的计算域范围转成 WGS84 的 [[s,w],[n,e]]。"""
+    """Convert the projected compute-domain extent to WGS84 [[s,w],[n,e]]."""
     from osgeo import osr
     src = osr.SpatialReference()
     src.ImportFromEPSG(int(str(info["crs"]).split(":")[1]))
@@ -1634,7 +1642,7 @@ def _bounds_from_domain(info: dict) -> list[list[float]]:
 
 
 def _lan_ips() -> list[str]:
-    """列出本机的局域网 IPv4 地址，便于在启动信息里给出可直接访问的地址。"""
+    """List the LAN IPv4 addresses of this machine, so startup output can show directly usable URLs."""
     import socket
     ips: list[str] = []
     try:
@@ -1648,7 +1656,7 @@ def _lan_ips() -> list[str]:
     if not ips:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("<SERVER_IP>", 80))       # 不实际发包，只为拿到本机出口 IP
+            s.connect(("<SERVER_IP>", 80))       # no actual packet is sent; only used to obtain the local egress IP
             ips.append(s.getsockname()[0])
             s.close()
         except Exception:                                     # noqa: BLE001
@@ -1661,7 +1669,7 @@ def main() -> int:
     print("荔湾区大风风险网站 · 服务启动")
     print("=" * 74)
 
-    # JVM 参数合法性检查 —— 提前暴露"跑半小时才发现的诡异失败"
+    # JVM option sanity check — surface "weird failures found after half an hour" early
     from server.qgis_env import validate_java_opts
     jvm_problems = validate_java_opts(config.JAVA_TOOL_OPTIONS)
     if jvm_problems:
@@ -1687,7 +1695,7 @@ def main() -> int:
     else:
         print("  计算域    : 未准备（首次提交计算或调用 /api/domain/prepare 时自动准备）")
 
-    # ---------------------------------------------------------------- 绑定
+    # ---------------------------------------------------------------- binding
     print()
     print("  " + "-" * 68)
     try:

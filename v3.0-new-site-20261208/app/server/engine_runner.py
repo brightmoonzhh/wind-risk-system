@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""S2 · 引擎计算子进程（替代 `urock_runner.py` 的 QGIS/UMEP 路径）。
+"""S2 · engine compute subprocess (replaces the QGIS/UMEP path of `urock_runner.py`).
 
-用**本项目自有引擎**（`engine/tests/run_prod.sh` → `halo_run.py`）算 15 m 风场，
-然后把结果整理成旧站 Web 层认识的产物：
+Computes the 15 m wind field with **this project's own engine**
+(`engine/tests/run_prod.sh` → `halo_run.py`), then shapes the results into
+artifacts the legacy-site Web layer understands:
 
-    <out_dir>/z1_5/<output_filename>.fgb           引擎产物（HWS/HWD/VWS/WS + 几何）
-    <out_dir>/z1_5/<output_filename>HWS.tif        由 fgb 自建（raster_from_fgb）
-    <out_dir>/Rockle_zones/*.geojson               引擎产物（分区，前端可视化）
-    <out_dir>/halo_run.json / grid_meta.json       引擎运行信息（供 _api/results/meta）
-    <out_dir>/result.json                          Web 层读这个（ok/artifacts/...）
+    <out_dir>/z1_5/<output_filename>.fgb           engine output (HWS/HWD/VWS/WS + geometry)
+    <out_dir>/z1_5/<output_filename>HWS.tif        built from the fgb (raster_from_fgb)
+    <out_dir>/Rockle_zones/*.geojson               engine output (zones, frontend visualization)
+    <out_dir>/halo_run.json / grid_meta.json       engine run info (for _api/results/meta)
+    <out_dir>/result.json                          the Web layer reads this (ok/artifacts/...)
 
-与旧 runner 的**契约完全一致**：
-    · 同样的 `--spec <spec.json>` 入参（字段见 `jobs.py::_build_spec`）
-    · 同样的 stdout 协议：`[STAGE] 文案` / `[PCT] 0-100` / `[ERROR] 原因` / 末行 `[DONE]`
-    · 同样的 `result.json`：`{ok, artifacts:{hws_tif, vector_fgb, run_info, z_dir}, ...}`
+**Contract identical** to the old runner:
+    · same `--spec <spec.json>` input (fields see `jobs.py::_build_spec`)
+    · same stdout protocol: `[STAGE] text` / `[PCT] 0-100` / `[ERROR] reason` / final line `[DONE]`
+    · same `result.json`: `{ok, artifacts:{hws_tif, vector_fgb, run_info, z_dir}, ...}`
 
-为什么要换：旧路径要 QGIS + UMEP 插件（Windows 专属、单档 ~29 min）；
-新引擎纯 Python + JVM，15 m 全区 **640~715 s**，且产物逐位可复现。
+Why switch: the old path needs QGIS + the UMEP plugin (Windows-only, ~29 min per case);
+the new engine is pure Python + JVM, whole 15 m area in **640~715 s**, and its output is bit-for-bit reproducible.
 """
 
 from __future__ import annotations
@@ -31,15 +32,15 @@ import time
 import traceback
 from pathlib import Path
 
-# 引擎入口（可用环境变量覆盖，便于换机器/换目录）
+# Engine entry point (overridable via env var, to move machine/directory)
 ENGINE_RUNNER = os.environ.get(
     "LW_ENGINE_RUNNER",
-    # 默认按"站点根/../engine"猜；部署时由 .env 的 LW_ENGINE_RUNNER 指定（install.sh 会写）
+    # Guess "site root/../engine" by default; on deploy .env's LW_ENGINE_RUNNER specifies it (install.sh writes it)
     str(Path(__file__).resolve().parents[2] / "engine" / "tests" / "run_prod.sh"),
 )
 MAX_ITER = os.environ.get("LW_MAX_ITER", "2000")
 
-#: 求解器"典型轮数"（实测 642~921，取 900 做进度分母；只影响进度条观感）
+#: Solver "typical rounds" (measured 642~921; 900 used as progress denominator, affects progress-bar feel only)
 EXPECTED_ROUNDS = 900.0
 _EPS_RE = re.compile(r"eps\s*=")
 _INIT_DONE = "Time spent for wind speed initialization"
@@ -56,16 +57,16 @@ def pct(v: float) -> None:
 
 def _monitor_engine_log(log_path: Path, proc: "subprocess.Popen",
                         t_start: float, expected_init: float) -> None:
-    """**真实进度**：盯引擎日志（run_prod 把 halo_run 输出重定向到 `<out>.log`）。
+    """**Real progress**: watch the engine log (run_prod redirects halo_run output to `<out>.log`).
 
-    为什么需要它：run_prod 的 stdout 只有最后一行 `[run_prod] EXIT=...`，
-    引擎跑 11 分钟期间 Web 端只看到 3% 不动 —— 进度条等于假的。
-    这里按两个阶段推：
-      · **初始化**：日志里出现 `Time spent for wind speed initialization` 之前，
-        用"已过时间 / 预计初始化时间"线性推进（3% → 40%）；
-      · **求解器**：之后数 `eps = ...` 行（每轮一行，是真实迭代数），
-        按 `已迭代 / 900` 推进（40% → 68%）。
-    并发安全：只读日志文件，不碰子进程。
+    Why needed: run_prod's stdout only has the last line `[run_prod] EXIT=...`;
+    while the engine runs for 11 minutes the Web side sees 3% frozen — the progress bar is fake.
+    Progress is derived in two phases:
+      · **initialization**: before `Time spent for wind speed initialization` appears in
+        the log, advance linearly with "elapsed time / expected init time" (3% → 40%);
+      · **solver**: after that, count `eps = ...` lines (one per round, the real iteration
+        count) and advance as `iterations / 900` (40% → 68%).
+    Concurrency-safe: only reads the log file, never touches the child process.
     """
     pos = 0
     iters = 0
@@ -96,18 +97,18 @@ def _monitor_engine_log(log_path: Path, proc: "subprocess.Popen",
         last_emit = now
         el = now - t_start
         if phase == "export":
-            # 求解器已结束、引擎在写指标/矢量：缓慢爬到 71%，等引擎退出后由主流程给 72%
+            # Solver finished, engine is writing metrics/vector: crawl slowly to 71%, main flow gives 72% after it exits
             pct(min(71.0, 68.0 + 0.05 * max(0.0, now - t_export)))
             stage("导出指标与矢量…")
         elif phase == "init":
             frac = el / max(60.0, expected_init)
             if frac <= 1.0:
-                # 预计时间内：线性 3% → 39.5%
+                # Within the estimate: linear 3% → 39.5%
                 pct(3.0 + 36.5 * frac)
                 stage(f"初始化中 {int(el)} s（预计 {int(expected_init)} s）")
             else:
-                # 超出预计（几何链长短受数据影响）：**继续缓慢爬**（0.05%/s，约 3%/min），
-                # 封顶 45%，避免出现"卡住不动"的假死观感
+                # Past the estimate (geometry chain length depends on the data): **keep crawling**
+                # (0.05%/s ≈ 3%/min), capped at 45%, to avoid the "stuck" dead-lock feel
                 pct(min(45.0, 39.5 + (el - expected_init) * 0.05))
                 stage(f"初始化中 {int(el)} s（比预计慢，仍在算）")
         else:
@@ -117,12 +118,12 @@ def _monitor_engine_log(log_path: Path, proc: "subprocess.Popen",
 
 
 def _expected_init_seconds(res: float, dz: float, cap: float) -> float:
-    """估一下"初始化"要多久（用于进度条分母）。取引擎总时的 60%（实测 54~66%）。"""
+    """Roughly how long "initialization" takes (progress-bar denominator). Uses 60% of engine total (measured 54~66%)."""
     try:
         try:
-            from . import estimate as _est          # 作为 server.engine_runner
+            from . import estimate as _est          # as server.engine_runner
         except ImportError:
-            import estimate as _est                 # 直接脚本运行
+            import estimate as _est                 # run as a plain script
         info = _est.estimate(res, dz, cap)
         return max(120.0, 0.60 * float(info.get("engine_seconds") or 600.0))
     except Exception:                               # noqa: BLE001
@@ -177,9 +178,9 @@ def main(argv: list[str] | None = None) -> int:
     cap = float(spec.get("height_cap") or 150.0)
     direction = float(spec["wind_direction"])
     speed = float(spec["wind_speed"])
-    # 【2026-11-12】风速参考高度由前端传入（默认 10 m）；引擎侧对应 z_ref。
+    # 【2026-11-12】Reference wind height comes from the frontend (default 10 m); engine side uses z_ref.
     ref_h = float(spec.get("ref_wind_height") or 10.0)
-    # 【2026-11-18】风廓线：power（默认）/ urban / user（user 需要 profile_file）
+    # 【2026-11-18】Wind profile: power (default) / urban / user (user requires profile_file)
     prof = str(spec.get("profile_type") or "power")
     prof_file = spec.get("profile_file") or ""
     out_h = str(spec.get("output_heights", "1.5")).split(",")[0].strip()
@@ -203,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     cmd += [
         "--zout", out_h,
         "--max-iter", str(int(MAX_ITER)),
-        "-f",                     # out_dir 里已有 spec.json
+        "-f",                     # spec.json already present in out_dir
     ]
     stage(f"启动引擎：{res:g} m 网格 · 风向 {direction:g}° · 风速 {speed:g} m/s "
           f"@{ref_h:g} m · 廓线 {prof}")
@@ -215,19 +216,19 @@ def main(argv: list[str] | None = None) -> int:
         cmd, cwd=str(Path(ENGINE_RUNNER).resolve().parent),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
-        # ⚠️ 2026-10-28：**不能**给引擎单独建会话。取消任务时 jobs.cancel 杀的是
-        #   "runner 的进程组"，而 start_new_session 会把 run_prod/halo_run 落到
-        #   另一个会话里 —— 实测任务显示 cancelled、引擎却继续跑（残留 5 个
-        #   halo_run，其中一个是 5 m/96 GB 的算例）。现在让引擎留在 runner 的
-        #   进程组里，killpg 一次连 run_prod、halo_run、java 一起收掉。
+        # ⚠️ 2026-10-28: the engine must **not** get its own session. On job cancel,
+        #   jobs.cancel kills the "runner's process group", and start_new_session would put
+        #   run_prod/halo_run into another session — measured: job shows cancelled but the engine
+        #   keeps running (5 leftover halo_run, one of them a 5 m/96 GB case). Now the engine stays
+        #   in the runner's process group, so one killpg sweeps run_prod, halo_run and java together.
         start_new_session=False,
     )
-    # 双保险：把引擎 pid 落盘，runner 自己被误杀时还能按 pid 收尸
+    # Belt and braces: persist the engine pid, so if the runner itself is killed the pid can still be reaped
     try:
         (out_dir / "_engine.pid").write_text(str(proc.pid), encoding="utf-8")
     except Exception:                                     # noqa: BLE001
         pass
-    # 【2026-10-28】真进度：盯引擎日志（run_prod 把 halo_run 的输出写进 <out>.log）
+    # 【2026-10-28】Real progress: watch the engine log (run_prod writes halo_run output into <out>.log)
     eng_log = Path(str(out_dir) + ".log")
     mon = threading.Thread(
         target=_monitor_engine_log,
@@ -254,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         tail.append(line[:400])
         if len(tail) > 120:
             del tail[:-120]
-        # 只把关键行透传给 Web 日志，避免 591,744 行的噪声
+        # pass only key lines through to the Web log, to avoid the noise of 591,744 lines
         if ("[run_prod]" in line or "[9.2计时" in line or "Time spent" in line
                 or "[PACK]" in line or "[C3D" in line or "EXIT=" in line):
             print(line, flush=True)
@@ -275,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     pct(72)
     stage(f"引擎完成，用时 {summary['calc_elapsed_s']:.0f} s")
 
-    # ---------------------------------------------------------------- 定位产物
+    # ---------------------------------------------------------------- locate artifacts
     fgb = out_dir / zdir / f"{out_name}.fgb"
     if not fgb.exists():
         cands = sorted(out_dir.glob(f"{zdir}/*.fgb"))
@@ -288,14 +289,14 @@ def main(argv: list[str] | None = None) -> int:
         fgb = cands[0]
         out_name = fgb.stem
 
-    # ------------------------------------------------------- 由 fgb 自建 HWS 栅格
+    # ------------------------------------------------------- build HWS raster from fgb
     stage(f"由 fgb 自建 {res:g} m HWS 栅格")
     pct(80)
     try:
         try:
-            from raster_from_fgb import build_hws_raster          # 同目录直跑
+            from raster_from_fgb import build_hws_raster          # run straight from same dir
         except ImportError:                                       # pragma: no cover
-            from .raster_from_fgb import build_hws_raster         # 包内导入
+            from .raster_from_fgb import build_hws_raster         # intra-package import
         hws_tif = out_dir / zdir / f"{out_name}HWS.tif"
         rinfo = build_hws_raster(fgb, hws_tif, mesh=res)
         summary["raster_from_fgb"] = rinfo
@@ -308,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
                      f"自建栅格失败：{type(exc).__name__}: {exc}", t0)
     pct(94)
 
-    # ------------------------------------------------------- 引擎元信息（供 meta 接口）
+    # ------------------------------------------------------- engine meta (for meta API)
     for name in ("halo_run.json", "grid_meta.json"):
         p = out_dir / name
         if p.exists():
@@ -322,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(result_path, summary, f"未找到预期产物 {hws_tif.name}", t0)
 
     summary["artifacts"] = {
-        "run_info": None,          # 新引擎没有 RunInfoURock.txt（信息在 halo_run.json）
+        "run_info": None,          # new engine has no RunInfoURock.txt (info is in halo_run.json)
         "hws_tif": str(hws_tif),
         "vector_fgb": str(fgb),
         "z_dir": zdir,

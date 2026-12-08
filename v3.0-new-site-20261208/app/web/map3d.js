@@ -1,41 +1,41 @@
 /* =========================================================================
- * 风场与城市的渲染
+ * Wind field and city rendering
  *
- * 设计原则（这是几轮试错后收敛的结论）
+ * Design principles (conclusions converged on after several rounds of trial and error)
  * -------------------------------------
- *  1. **全部在前端画**。后端只提供数据，不出图。
- *     为什么：格子必须和底图严格对齐，而"对齐"只有用同一套投影函数
- *     正反算才能保证。后端出图 + 前端贴图的做法，一旦两边对投影的理解
- *     有细微差异（视野角点取法、内边距、坐标系），就会出现整体偏移，
- *     而且极难排查。前端逐格投影则天然自洽。
+ *  1. **Draw everything on the frontend**. The backend only provides data, not images.
+ *     Why: the grid must align exactly with the basemap, and alignment can only be guaranteed
+ *     by forward and inverse transforms of the same projection functions.
+ *     Subtle differences in projection understanding (viewport corner sampling, padding, coordinate system) cause an overall offset,
+ *     and it is extremely hard to debug. Per-cell projection on the frontend is inherently self-consistent.
  *
- *  2. **渲染不依赖底图**。自带 Web Mercator 投影：
- *     有高德时用高德的投影（与瓦片严格一致），没有就用自带的。
- *     底图失败不影响风场显示。
+ *  2. **Rendering does not depend on the basemap**. Built-in Web Mercator projection:
+ *     use AMap's projection when AMap is present (strictly consistent with tiles), otherwise the built-in one.
+ *     A basemap failure does not affect wind field display.
  *
- *  3. **格子一格一个方块**，颜色按阵风风速分级，与图例一致。
+ *  3. **One square per grid cell**, colored by gust speed level, consistent with the legend.
  *
- * 坐标系：计算结果 WGS84，高德底图 GCJ-02，荔湾处相差约 622 m。
- * 后端提供逐行/逐列偏移表，**只在用高德底图时应用**。
+ * Coordinate systems: results are WGS84, the AMap basemap is GCJ-02, differing by ~622 m at Liwan.
+ * The backend provides row/column offset tables, **applied only when the AMap basemap is used**.
  * ========================================================================= */
 
 'use strict';
 
 const Map3D = (function () {
 
-  /* 平移参考点（smearFrame / syncBackBuffer 用它算像素位移）：取研究区中心，恒定不变 */
+  /* Pan reference point (smearFrame / syncBackBuffer use it to compute pixel shift): study area center, constant */
   const REF_LON = 113.22;
   const REF_LAT = 23.10;
 
-  /* gcj.js 里的 `const GCJ` 是**经典脚本的全局词法变量**，不在 window 上；
-   * 之前写 window.GCJ 拿到的是 undefined，于是"精确 GCJ"一直没生效（退回查表，
-   * 最大差 8.3 m —— 用户看到的偏移就是这个）。这里统一用下面的取法。 */
+  /* `const GCJ` in gcj.js is a **global lexical variable of a classic script**, not on window;
+   * window.GCJ used to be undefined, so exact GCJ never took effect (it fell back to the lookup table,
+   * max difference 8.3 m — which is exactly the offset users saw). Use the accessor below everywhere. */
   function getGCJ() {
     try { return (typeof GCJ !== "undefined") ? GCJ : (window.GCJ || null); }
     catch (e) { return window.GCJ || null; }
   }
 
-  /* ======================================================== 墨卡托投影 */
+  /* ======================================================== Mercator projection */
   const TILE = 256;
   const MAX_LAT = 85.0511287798;
 
@@ -51,7 +51,7 @@ const Map3D = (function () {
     return 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
   }
 
-  /* ======================================================== 视口 */
+  /* ======================================================== Viewport */
   function createViewport() {
     return {
       kind: 'mercator',
@@ -60,10 +60,10 @@ const Map3D = (function () {
       zoom: 12.5,
       width: 800,
       height: 600,
-      // 以下两项**只在自带墨卡托模式**（无底图）使用：
-      // 高德模式下的旋转/俯仰由高德自己完成，这里不重复施加。
-      rot: 0,            // 方位角（弧度）
-      pitchScale: 1,     // 俯仰带来的地面纵向压缩 = cos(pitch)
+      // The following two are used **only in built-in Mercator mode** (no basemap):
+      // in AMap mode rotation/pitch are handled by AMap itself and not re-applied here.
+      rot: 0,            // azimuth (radians)
+      pitchScale: 1,     // ground vertical compression from pitch = cos(pitch)
 
       setSize(w, h) {
         this.width = Math.max(1, w);
@@ -71,24 +71,24 @@ const Map3D = (function () {
       },
       scale() { return TILE * Math.pow(2, this.zoom); },
 
-      /** 【2026-12-03】带底图时的主要开销来源：每个顶点都要
-       *  `new AMap.LngLat()` + `map.lngLatToContainer()`（一帧几万次）。
+      /** 【2026-12-03】Main cost source with a basemap: every vertex needs
+       *  `new AMap.LngLat()` + `map.lngLatToContainer()` (tens of thousands per frame).
        *
-       *  但在固定俯仰/旋转/缩放下，高德的屏幕坐标对 (lon, mercY(lat)) 是**线性**的，
-       *  所以每帧只用 3 个采样点拟合一个仿射，其余顶点走纯数学即可，
-       *  误差在局部（几公里）内可忽略。
+       *  But under fixed pitch/rotation/zoom, AMap screen coordinates are **linear** in (lon, mercY(lat)),
+       *  so 3 sample points per frame suffice to fit an affine and all other vertices go through pure math,
+       *  with negligible error locally (within a few km).
        *
-       *  采样必须走**同一个** lngLatToContainer，这样带底图的拖动语义与逐点调用一致
-       *  （包括高德返回"目标中心"时的行为），不会引入新的偏差。
-       *  `?amapaffine=0` 可关掉做 A/B。
+       *  Sampling must use the **same** lngLatToContainer, so drag semantics with a basemap match per-point calls
+       *  (including AMap returning the "target center") and no new bias is introduced.
+       *  `?amapaffine=0` disables it for A/B comparison.
        */
       fitAffine() {
         this._aff = null;
-        /* 【2026-12-03】默认关闭。
-         * 真机诊断（Map3D.diag(true) 的地标十字）显示：我们的投影与底图上的同名地标
-         * 存在"越靠东偏差越大"的系统性偏移，符合"比例不对"而不是"整体平移"。
-         * 怀疑三点拟合的比例受高德 Pixel 取整影响。先回到逐点精确投影；
-         * 需要用 ?amapaffine=1 打开做 A/B。 */
+        /* 【2026-12-03】Disabled by default.
+         * On-device diagnostics (landmark crosses from Map3D.diag(true)) show: our projection and same-name landmarks on the basemap
+         * have a systematic offset that grows toward the east, consistent with a wrong scale rather than a uniform translation.
+         * Suspect the 3-point fit scale is affected by AMap Pixel rounding. Reverted to exact per-point projection;
+         * use ?amapaffine=1 to enable it for A/B. */
         try {
           if (window.__amapAffine === undefined) {
             window.__amapAffine =
@@ -118,7 +118,7 @@ const Map3D = (function () {
         } catch (e) { this._aff = null; }
       },
 
-      /** 经纬度 → 屏幕像素 */
+      /** lon/lat → screen pixels */
       project(lon, lat) {
         if (this.kind === 'amap' && this.amap) {
           const a = this._aff;
@@ -131,7 +131,7 @@ const Map3D = (function () {
             const p = this.amap.lngLatToContainer(
               new window.AMap.LngLat(lon, lat));
             return { x: p.x, y: p.y };
-          } catch (e) { /* 退回自算 */ }
+          } catch (e) { /* fall back to self-computed */ }
         }
         const s = this.scale();
         let wx = lonToWorldX(lon, s) - lonToWorldX(this.center[0], s);
@@ -145,14 +145,14 @@ const Map3D = (function () {
         return { x: this.width / 2 + wx, y: this.height / 2 + wy * this.pitchScale };
       },
 
-      /** 屏幕像素 → 经纬度（与 project 严格互逆） */
+      /** screen pixels → lon/lat (strictly inverse of project) */
       unproject(px, py) {
         if (this.kind === 'amap' && this.amap) {
           try {
             const ll = this.amap.containerToLngLat(
               new window.AMap.Pixel(px, py));
             return [ll.getLng(), ll.getLat()];
-          } catch (e) { /* 退回自算 */ }
+          } catch (e) { /* fall back to self-computed */ }
         }
         const s = this.scale();
         let rx = px - this.width / 2;
@@ -167,7 +167,7 @@ const Map3D = (function () {
                 worldYToLat(ry + latToWorldY(this.center[1], s), s)];
       },
 
-      /** 视野范围。用同一套投影正反算，保证自洽。 */
+      /** View bounds. Uses the same projection forward and inverse, so it is self-consistent. */
       bounds() {
         const nw = this.unproject(0, 0);
         const se = this.unproject(this.width, this.height);
@@ -181,21 +181,21 @@ const Map3D = (function () {
     };
   }
 
-  /* ======================================================== 状态 */
+  /* ======================================================== State */
   const state = {
     backCanvas: null,
     backCtx: null,
-    backRef: null,        // 上一帧参考点屏幕坐标（见 smearFrame）
+    backRef: null,        // previous frame reference point in screen coords (see smearFrame)
     backZoom: 0,
     backPitch: 0,
     backBearing: 0,
     backValid: false,
-    lastFullDraw: 0,      // 上一次全量重绘时间（smear 与它配合）
+    lastFullDraw: 0,      // last full redraw time (used together with smear)
     smearCount: 0,
     viewport: null,
     amap: null,
     hasBasemap: false,
-    useAmap3D: false,          // 是否使用高德自带的 3D 建筑
+    useAmap3D: false,          // whether to use AMap's built-in 3D buildings
     gridMeta: null,
     buildings: null,
     bldIndex: null,
@@ -203,13 +203,13 @@ const Map3D = (function () {
     gustFactor: 1.5,
     showBuildings: true,
     showWind: true,
-    /* 历史树木倒伏点位（2026-10-28 新增）
-     * 源数据 `data/LIWANtree/24-26树木倒伏点位pj.shp`：EPSG:4526（与引擎同系），
-     * 由 `app/server/build_trees.py` 转成 WGS84 的 `static/trees_points.json`。
-     * 底图是 GCJ-02，所以绘制前还要按 `gcjShiftAt` 加偏移（同建筑的处理）。 */
+    /* Historical fallen-tree points (added 2026-10-28)
+     * Source data `data/LIWANtree/24-26树木倒伏点位pj.shp`: EPSG:4526 (same system as the engine),
+     * converted by `app/server/build_trees.py` into the WGS84 `static/trees_points.json`.
+     * The basemap is GCJ-02, so before drawing add the offset via `gcjShiftAt` (same as buildings). */
     showTrees: true,
-    trees: null,          // [[lon, lat, 日期, 地址, 树种, 规格, 棵树, 所属片, 处理方, 备注], …]
-    treesScreen: null,    // 上一帧的屏幕坐标缓存（用于悬停拾取）
+    trees: null,          // [[lon, lat, date, address, species, spec, count, zone, handler, note], …]
+    treesScreen: null,    // cached screen coords from the previous frame (for hover picking)
     host: null,
     canvas: null,
     ctx: null,
@@ -218,25 +218,25 @@ const Map3D = (function () {
     drawnCells: 0,
     drawnBuildings: 0,
     drawnBlocks: 0,
-    // 节流：地图交互期间不逐帧全量重绘
+    // throttling: no per-frame full redraw while the map is being interacted with
     rafPending: false,
     lastDraw: 0,
-    interactGap: 0,         // 交互中的动态重绘间隔（ms，16–110，见 scheduleDraw 的说明）
-    interactLoop: 0,        // 交互自驱 rAF 循环句柄（见 startInteractLoop）
+    interactGap: 0,         // dynamic redraw interval during interaction (ms, 16–110, see scheduleDraw)
+    interactLoop: 0,        // self-driven rAF loop handle used during interaction (see startInteractLoop)
     pitch: 50,
     bearing: 0,
-    windAlpha: 0.60,        // 风场图层透明度：底图与城市要能透出来才好看
-    maxRenderDpr: 1.5,      // 渲染分辨率上限（见 draw() 里的说明）
+    windAlpha: 0.60,        // wind layer opacity: basemap and city must show through to look right
+    maxRenderDpr: 1.5,      // max render resolution (see the notes in draw())
     renderDpr: 1,
-    dynScale: 1,            // 自适应分辨率倍率（0.6–1，按实测帧耗时自动升降）
-    frameEma: 0,            // 绘制耗时的指数滑动平均（ms）
-    heightExag: 2.5,        // 建筑垂直放大。区级尺度（zoom 12–15）下
-                            // 真实比例只有 1–3 px，不放大看不出"3D 城市"
+    dynScale: 1,            // adaptive resolution factor (0.6–1, raised/lowered from measured frame cost)
+    frameEma: 0,            // exponential moving average of draw cost (ms)
+    heightExag: 2.5,        // vertical building exaggeration. At district scale (zoom 12–15)
+                            // true scale is only 1–3 px; without exaggeration there is no "3D city"
   };
 
-  /* ======================================================== 数据加载 */
-  /* 登录令牌只存在内存里（见 login.js 的 LWAuth）：这里的原生 fetch
-   * 不走 app.js 的 api()，必须自己带上 Authorization，否则 401。 */
+  /* ======================================================== Data loading */
+  /* The login token lives only in memory (see LWAuth in login.js): the native fetch here
+   * does not go through app.js api(), so it must add Authorization itself, otherwise 401. */
   const authHeaders = () => (window.LWAuth ? LWAuth.headers() : {});
 
   async function loadGrid(apiBase, onProgress) {
@@ -276,7 +276,7 @@ const Map3D = (function () {
     return payload;
   }
 
-  /* ======================================================== 颜色 */
+  /* ======================================================== Colors */
   function colorForGust(g, levels) {
     let col = (levels && levels.length) ? levels[0].color : '#2c7bb6';
     for (const lv of (levels || [])) if (g >= lv.min_gust) col = lv.color;
@@ -284,16 +284,16 @@ const Map3D = (function () {
   }
   function setLegend(levels) { state.legend = levels || []; buildPalette(); }
 
-  /* ---------------------------------------------------- 调色板
+  /* ---------------------------------------------------- Palette
    *
-   * 【为什么不能直接用"等级色"平铺】
-   * 实测一次南风 10 m/s：98.7% 的格子都落在最低那一级，整片风场就是
-   * 一块纯蓝的"贴纸"，既看不出风速结构，也谈不上好看。
-   * 这里在**等级内部**做明度渐变（低端偏暗、高端偏亮）：
-   *   · 颜色色相仍然代表等级 —— 风险分级的语义没有变；
-   *   · 同一级里的强弱变化看得出来，风场才有"流动感"。
-   * 同时把它做成 256 级查表：每帧近万次取色从"查等级 + 拼字符串"
-   * 变成一次数组下标，绘制更快。
+   * 【Why level colors cannot simply be tiled】
+   * Measured with a 10 m/s southerly: 98.7% of cells fall in the lowest level, so the whole wind field is
+   * a plain blue "sticker" — no wind speed structure visible, and not good looking either.
+   * So a brightness gradient is applied **within a level** (darker at the low end, brighter at the high end):
+   *   · hue still represents the level — the risk-level semantics are unchanged;
+   *   · strength variation within a level stays visible, which gives the wind field a sense of flow.
+   * It is also baked into a 256-entry lookup table: ~10k color lookups per frame go from level lookup + string concat
+   * to a single array index, making drawing faster.
    */
   function hexToRgb(hex) {
     const s = String(hex || '#2c7bb6').replace('#', '');
@@ -328,8 +328,8 @@ const Map3D = (function () {
         ? levels[li + 1].min_gust : Math.max(lo + 1, mx);
       const t = Math.max(0, Math.min(1, (g - lo) / Math.max(1e-6, hi - lo)));
       const c = hexToRgb(levels[li].color);
-      const fd = 0.70 * (1 - t);          // 级内低端 → 压暗（拉开风速结构）
-      const fw = 0.36 * t;                // 级内高端 → 提亮
+      const fd = 0.70 * (1 - t);          // low end of level → darken (spreads out wind structure)
+      const fw = 0.36 * t;                // high end of level → brighten
       let r = c[0] * (1 - fd) + dark[0] * fd;
       let gg = c[1] * (1 - fd) + dark[1] * fd;
       let b = c[2] * (1 - fd) + dark[2] * fd;
@@ -342,7 +342,7 @@ const Map3D = (function () {
     state.palette = { max: mx, strs };
   }
 
-  /** 阵风值 → 调色板下标（与 rampColor 同一套映射） */
+  /** gust value → palette index (same mapping as rampColor) */
   function rampIndex(g) {
     const p = state.palette;
     if (!p) return 0;
@@ -356,13 +356,13 @@ const Map3D = (function () {
     return (p && p.strs[k]) || '#2c7bb6';
   }
 
-  /** 把风场矩形按颜色桶暂存（见 drawCells 里的说明）。缓冲复用，按需增长。 */
+  /** Buffer wind rects into color buckets (see drawCells). Buffers are reused and grow on demand. */
   function windRect(k, x, y, w, h) {
     const buckets = state.windBuckets || (state.windBuckets = new Map());
     let b = buckets.get(k);
     if (!b) { b = { n: 0, a: new Float32Array(2048) }; buckets.set(k, b); }
     if (b.n * 4 + 4 > b.a.length) {
-      if (b.a.length >= 131072) return;      // 上限，极端情况丢弃
+      if (b.a.length >= 131072) return;      // cap: dropped in extreme cases
       const bigger = new Float32Array(b.a.length * 2);
       bigger.set(b.a);
       b.a = bigger;
@@ -372,49 +372,49 @@ const Map3D = (function () {
     b.n++;
   }
 
-  /* 【坐标系结论 · 2026-09-21 用 OSM 真值定量测定】
+  /* 【Coordinate system conclusion · 2026-09-21, measured quantitatively against OSM ground truth】
    *
-   * 事实链：
-   *  ① 本项目数据（建筑载荷、URock 风场栅格）都是 **WGS84**。
-   *     测法：把建筑质心与 OSM（真 WGS84）建筑做吻合率扫描，289 个候选
-   *     位移里最优就在 (0,0)，吻合率 39.8%；按"数据是 GCJ"去减偏移后
-   *     只剩 10.5%。→ 数据是 WGS84，没有疑问。
-   *  ② 高德底图是 **GCJ-02**，与 WGS84 在荔湾相差约 540 m（东 +0.00541°、
-   *     南 −0.00265°）。
-   *  ③ 建筑与风场栅格同基准（两者外包仅差 0.0002°≈20 m，正好是外扩 100 m）。
+   * Facts:
+   *  ① This project data (building loads, URock wind grid) is **WGS84**.
+   *     Method: scanned the match rate of building centroids against OSM (true WGS84) buildings; of 289 candidate
+   *     shifts the best is at (0,0) with 39.8% match rate; subtracting the offset assuming the data was GCJ
+   *     leaves only 10.5%. → the data is WGS84, no doubt.
+   *  ② The AMap basemap is **GCJ-02**, differing from WGS84 by ~540 m at Liwan (east +0.00541°,
+   *     south −0.00265°).
+   *  ③ Buildings and the wind grid share a datum (their bounding boxes differ by only 0.0002°≈20 m, exactly the 100 m padding).
    *
-   * 推论：**只要用高德底图，风场和建筑都必须做 WGS84→GCJ 换算**，
-   * 三者才会重合。历史上只有风场做了换算、建筑没做 —— 这正是
-   * "建筑、风场、底图三者互相偏移"的根因。反过来，无底图模式
-   * （自带墨卡托、WGS84）里谁都不该换算。
+   * Implication: **whenever the AMap basemap is used, both wind field and buildings must be converted WGS84→GCJ**,
+   * and only then do all three coincide. Historically only the wind field was converted and buildings were not — exactly
+   * the root cause of "buildings, wind field and basemap all offset from each other". Conversely, in no-basemap mode
+   * (built-in Mercator, WGS84) nothing should be converted.
    */
   const enableGcjOffset = true;
   function useGcj() { return enableGcjOffset && state.hasBasemap; }
 
-  /* ★ 俯仰上限（度）。**唯一来源**，不要在别处再写一个数。
+  /* ★ Pitch cap (degrees). **Single source of truth**, do not hardcode another number elsewhere.
    *
-   * 为什么是 62 而不是原来的 70（2026-09-28 用户反馈"这都成啥了"）：
-   * 俯仰 >62° 时地面在屏幕上的纵向被压缩到极限，楼体竖边只能在屏幕上竖着
-   * 画成一根根细长三角形、直指地平线；而底图在那个角度也没有可信的贴图内容
-   * 可参照 —— 整屏看起来就是"巨大平面横贯全屏"，像渲染坏了。
-   * **这不是渲染 bug，是几何后果**：实测在 69° 下把高度位移完全关掉
-   * （退回旧的纯竖直算法），长条一模一样 ⇒ 与高度位移无关。
-   * 62° 仍是很强的 3D 视角，但画面保持可读。
+   * Why 62 instead of the previous 70 (user feedback 2026-09-28: "what has this turned into"):
+   * above 62° pitch the ground is vertically compressed to the limit on screen; vertical building edges can then only be drawn
+   * as long thin triangles pointing straight at the horizon, and at that angle the basemap has no credible texture content
+   * to reference either — the whole screen looks like "a giant plane across the viewport", like broken rendering.
+   * **This is not a rendering bug but a geometric consequence**: measured at 69° with height shift fully disabled
+   * (falling back to the old purely vertical algorithm), the bars are identical ⇒ unrelated to height shift.
+   * 62° is still a strong 3D view while the image stays readable.
    */
   const PITCH_MAX_DEG = 62;
   function clampPitch(v) {
     return Math.max(0, Math.min(PITCH_MAX_DEG, v));
   }
 
-  /** 每格的经纬度跨度（**按轴分别算**）。
+  /** Lon/lat span per cell (**computed per axis**).
    *
-   *  ⚠️ 这里曾经是一个影响很大的 bug：旧代码用
-   *     cellDeg = cell_size_m / 111320 同时套在经纬两个方向上。
-   *     纬度 1° ≈ 111320 m 没错，但经度 1° ≈ 111320·cos(lat)，
-   *     荔湾（23.1°N）只有约 102400 m。于是经度方向每格少算 8%，
-   *     累积到计算域东边缘就是 **735 m** —— 表现正是"风场与建筑对不上，
-   *     而且越往东差得越多"。修法：直接用后端给的边界除以格数，
-   *     这才是权威值（栅格的实际像元大小可能不是整 15 m）。
+   *  ⚠️ This used to be a high-impact bug: the old code used
+   *     cellDeg = cell_size_m / 111320 for both lat and lon.
+   *     1° of latitude ≈ 111320 m is right, but 1° of longitude ≈ 111320·cos(lat),
+   *     which is only ~102400 m at Liwan (23.1°N). So each cell was 8% short in longitude,
+   *     accumulating to **735 m** at the east edge of the domain — exactly "the wind field does not match the buildings,
+   *     and the error grows eastward". Fix: divide the backend-provided bounds by the cell count directly,
+   *     which is authoritative (the actual raster cell size may not be exactly 15 m).
    */
   function cellSpacing(meta) {
     return {
@@ -423,25 +423,25 @@ const Map3D = (function () {
     };
   }
 
-  /* ---------------------------------------------------- 格网 ↔ 经纬度映射
+  /* ---------------------------------------------------- Grid ↔ lon/lat mapping
    *
-   * ⚠️ 2026-10-28：**不能再用 `lon = west + i·sp.lon` 这种轴对齐铺法**。
-   * 结果栅格在 EPSG:4526（3° 高斯克吕格）里轴对齐，而荔湾离中央经线 114°
-   * 约 0.83°，**子午线收敛角** γ ≈ 0.83°×sin(23.1°) ≈ **0.33°**：
-   * 投影的"北"与经纬度的"北"差 0.33°，10 km 宽的栅格两端错开 ~57 m。
-   * 旧代码只转 2 个角求 min/max（还混用了不同角点），于是前端把整片风场
-   * 平移了几十米、并丢掉 0.33° 的旋转 —— 用户看到"风场要上移/右移再顺时针
-   * 转一点才和建筑对齐"就是这个。
+   * ⚠️ 2026-10-28: **stop using axis-aligned layouts like `lon = west + i·sp.lon`**.
+   * The result grid is axis-aligned in EPSG:4526 (3° Gauss-Krüger), while Liwan is about 0.83° away from
+   * the 114° central meridian, so **meridian convergence** γ ≈ 0.83°×sin(23.1°) ≈ **0.33°**:
+   * projection north and geographic north differ by 0.33°, offsetting the ends of a 10 km wide grid by ~57 m.
+   * The old code transformed only 2 corners for min/max (and mixed different corners), so the frontend shifted
+   * the whole wind field by tens of meters and lost the 0.33° rotation — what users saw as "the wind field must move up/right and rotate clockwise
+   * a bit to align with the buildings" was exactly this.
    *
-   * 现在后端下发 4 个角点的 WGS84 坐标，这里用**双线性**插值
-   * （GK 栅格转经纬度后是一阶仿射，双线性对它精确）。
+   * Now the backend sends WGS84 coordinates of 4 corners, and **bilinear** interpolation is used here
+   * (after GK grid → lon/lat the mapping is first-order affine, so bilinear is exact for it).
    */
   const _llTmp = [0, 0];
 
-  /* ================= 回退开关：?frame=legacy|corners =================
-   * legacy（**默认**）：§11.12 之前的算法 —— 原点只转 2 个角（混用角点）、
-   *   轴对齐铺格 + GCJ 逐列/逐行偏移表。用户反馈"新版更差"，先回退到这个。
-   * corners：§11.12/§11.13 的新算法 —— 4 角/65×65 控制点 + 三层共用 GCJ 场。
+  /* ================= Fallback switch: ?frame=legacy|corners =================
+   * legacy (**default**): algorithm before §11.12 — origin transforms only 2 corners (mixed corners),
+   *   axis-aligned cells + per-column/row GCJ offset tables. User reported "the new version is worse", so fall back to this first.
+   * corners: the new algorithm of §11.12/§11.13 — 4 corners/65×65 control points + one GCJ field shared by all three layers.
    */
   const FRAME_MODE = (() => {
     try {
@@ -449,7 +449,7 @@ const Map3D = (function () {
     } catch (e) { return "legacy"; }
   })();
 
-  /** legacy 模式的轴对齐铺格（用 meta.legacy 的原点，保证与旧版逐像素一致） */
+  /** Axis-aligned cell layout for legacy mode (uses the meta.legacy origin so it matches the old version pixel for pixel) */
   function legacyLL(meta, i, j) {
     const L = meta.legacy || meta;
     const sp = {
@@ -458,11 +458,11 @@ const Map3D = (function () {
     };
     return [L.west + i * sp.lon, L.north - j * sp.lat];
   }
-  /** 分段双线性（5×5 控制点）：把 (i,j) 精确映射到经纬度。
-   *  4 角单块双线性在 13 km 跨距上还有 ~4 m 残差，分段后降到亚米级。 */
+  /** Piecewise bilinear (5×5 control points): maps (i,j) exactly to lon/lat.
+   *  Single-block bilinear over 4 corners still leaves ~4 m residual across a 13 km span; piecewise brings it below 1 m. */
   function makeCtrlMapper(meta) {
-    // ★ 优先用后端算好的 GCJ 控制点：直接 (i,j) → GCJ 经纬度，0 偏差
-    // §11.12 版本：几何用 WGS84 控制点（ctrl），GCJ 仍走逐列/逐行表
+    // ★ Prefer backend-computed GCJ control points: (i,j) → GCJ lon/lat directly, zero bias
+    // §11.12 version: geometry uses WGS84 control points (ctrl), GCJ still uses per-column/row tables
     const src = meta.ctrl;
     const N = src.n, P = src.lonlat;
     const w = meta.width, h = meta.height;
@@ -504,20 +504,20 @@ const Map3D = (function () {
       },
     };
   }
-  /* 三层共用**同一张 GCJ 场**（2026-10-28 定案）
+  /* All three layers share **one GCJ field** (settled 2026-10-28)
    *
-   * 要求：建筑 / 树木点位 / 风场栅格三者之间必须 **0 偏差**；三者与高德底图尽量 0。
-   * 做法：后端给出 65×65 控制点的**精确 GCJ 坐标**，前端定义唯一的场：
-   *        GCJ(lon,lat) = 双线性(ctrl_gcj, 由 WGS84 反解出的 (i,j))
-   * 三个图层都只走这一个函数 ⇒ 互相之间按构造为 0（只差浮点舍入）；
-   * 与真实 GCJ 的差 = 65×65 分段双线性的插值残差（实测毫米级）。
+   * Requirement: buildings / tree points / wind grid must have **zero bias** between them; and as close to zero as possible against the AMap basemap.
+   * Approach: the backend provides **exact GCJ coordinates** of 65×65 control points; the frontend defines one single field:
+   *        GCJ(lon,lat) = bilinear(ctrl_gcj, (i,j) recovered from WGS84)
+   * All three layers use only this function ⇒ zero between them by construction (apart from float rounding);
+   * difference from real GCJ = interpolation residual of the 65×65 piecewise bilinear (millimeter level in measurements).
    */
   function makeGcjField(meta) {
     const c = meta && meta.ctrl_gcj;
     if (!c || !(c.n > 1)) return null;
     const N = c.n, P = c.lonlat;
     const w = meta.width, h = meta.height;
-    const geom = makeGridMapper(meta);          // WGS84 几何映射（0.00 m 精度）
+    const geom = makeGridMapper(meta);          // WGS84 geometry mapping (0.00 m precision)
     const ij = [0, 0];
     function at(i, j, out) {
       let u = (i / w) * (N - 1), v = (j / h) * (N - 1);
@@ -537,7 +537,7 @@ const Map3D = (function () {
     }
     return {
       at,
-      /** WGS84 → GCJ（建筑顶点 / 树点都用它，和风场节点同一个场） */
+      /** WGS84 → GCJ (used by building vertices / tree points; same field as wind grid nodes) */
       ll(lon, lat, out) {
         geom.ij(lon, lat, ij);
         return at(ij[0], ij[1], out);
@@ -550,7 +550,7 @@ const Map3D = (function () {
     const sp = cellSpacing(meta);
     const c = meta && meta.corners;
     if (!c || !c.nw || !c.ne || !c.se || !c.sw) {
-      return {                       // 老数据（无 corners）：退回轴对齐近似
+      return {                       // old data (no corners): fall back to axis-aligned approximation
         ll(i, j, out) {
           out[0] = meta.west + i * sp.lon;
           out[1] = meta.north - j * sp.lat;
@@ -600,8 +600,8 @@ const Map3D = (function () {
     };
   }
 
-  /** 取某点的 GCJ 偏移（用后端下发的逐行/逐列表，双线性插值）。
-   *  域内偏移梯度实测仅约 16 m，可分离近似足够（半个格子以内）。 */
+  /** GCJ offset at a point (from the backend row/column tables, bilinear interpolation).
+   *  Measured offset gradient across the domain is only ~16 m, so the separable approximation is enough (within half a cell). */
   function gcjShiftAt(lon, lat, meta) {
     const dl = meta && meta.gcj_dlon, dt = meta && meta.gcj_dlat;
     if (!dl || !dt) return null;
@@ -619,7 +619,7 @@ const Map3D = (function () {
     return [a, b];
   }
 
-  /* ======================================================== 画布 */
+  /* ======================================================== Canvas */
   function ensureCanvas() {
     if (state.canvas || !state.host) return;
     const cv = document.createElement('canvas');
@@ -633,24 +633,24 @@ const Map3D = (function () {
     console.info('[map3d] 渲染画布已创建');
   }
 
-  /* ---------------------------------------------------- 绘制节流
+  /* ---------------------------------------------------- Draw throttling
    *
-   * 实测（2026-10-28，真鼠标拖动 2 s，headless Chromium）：
-   *   原有 `MIN_DRAW_INTERVAL_INTERACT = 110` ⇒ **2 秒只重绘 17 次（≈8 fps）**，
-   *   而高德底图是 60 fps —— 这就是用户看到的"建筑比地图慢半拍"：
-   *   地图在动、建筑每 110 ms 才跳一格。
-   *   而同一时刻单帧成本只有 8~27 ms（bldPrepMs 占大头），完全撑得住 30 fps。
+   * Measured (2026-10-28, real mouse drag for 2 s, headless Chromium):
+   *   the previous `MIN_DRAW_INTERVAL_INTERACT = 110` ⇒ **only 17 redraws in 2 s (≈8 fps)**,
+   *   while the AMap basemap runs at 60 fps — this is the "buildings lag half a beat behind the map" users saw:
+   *   the map moves while buildings jump only once every 110 ms.
+   *   Meanwhile a single frame costs only 8~27 ms (bldPrepMs dominates), easily supporting 30 fps.
    *
-   * 新策略：交互中基线 **33 ms（≈30 fps）**，并按实测帧成本**自适应退让**
-   * （`state.interactGap` ∈ [33, 110]）：
-   *   · 上一帧 > 20 ms → 间隔 +8 ms（密集高楼区自动降到 ~15 fps，别把主线程占满）
-   *   · 上一帧 < 12 ms → 间隔 −4 ms（回到 30 fps）
-   * 松手后回到全质量 + MIN_DRAW_INTERVAL。
+   * New strategy: baseline **33 ms (≈30 fps)** during interaction, **adaptively backing off** by measured frame cost
+   * (`state.interactGap` ∈ [33, 110]):
+   *   · last frame > 20 ms → interval +8 ms (dense high-rise areas drop to ~15 fps automatically, do not saturate the main thread)
+   *   · last frame < 12 ms → interval −4 ms (back to 30 fps)
+   * After release, back to full quality + MIN_DRAW_INTERVAL.
    */
   const MIN_DRAW_INTERVAL = 40;
-  const MIN_DRAW_INTERVAL_INTERACT = 16;    // ≈60 fps 上限：交互中建筑尽量跟手（成本高时自动退让）
-  const MIN_DRAW_INTERVAL_NONE = 33;        // 无底图时交互中**不能**放慢：
-                                            // 画布本身就是整个视图，放慢=拖动变卡
+  const MIN_DRAW_INTERVAL_INTERACT = 16;    // ≈60 fps cap: buildings follow the drag as closely as possible (auto back-off when costly)
+  const MIN_DRAW_INTERVAL_NONE = 33;        // without a basemap interaction **must not** slow down:
+                                            // the canvas is the whole view, slowing down = laggy dragging
   const INTERACT_GAP_MIN = 16;
   const INTERACT_GAP_MAX = 110;
 
@@ -666,7 +666,7 @@ const Map3D = (function () {
            : MIN_DRAW_INTERVAL_NONE)
         : MIN_DRAW_INTERVAL;
       if (now - state.lastDraw < minGap) {
-        // 距上次太近，延后一帧再画
+        // too soon since the last draw, defer by one frame
         setTimeout(scheduleDraw, minGap - (now - state.lastDraw));
         return;
       }
@@ -675,22 +675,22 @@ const Map3D = (function () {
     });
   }
 
-  /* ---------------------------------------------------- 交互自驱重绘循环
+  /* ---------------------------------------------------- Self-driven interaction redraw loop
    *
-   * 为什么不靠事件/回调：实测（真机）挂在 AMap.CustomLayer 上时，拖动过程中
-   * 高德只平移自己的图层画布、**不回调 render()**，于是建筑与风场整段"冻住"，
-   * 松手才补一帧 —— 用户看到的就是"建筑不动，松手才跟上"。
-   * 这里改成自己起一个 rAF 循环：只要 `state.interacting` 为真就按 16~110 ms
-   * 的间隔重画，**与高德是否回调无关**。
+   * Why not rely on events/callbacks: measured on a real device, when mounted on AMap.CustomLayer during a drag
+   * AMap only pans its own layer canvas and **does not call render()**, so buildings and wind field freeze completely
+   * and catch up with one frame on release — exactly "buildings do not move, then snap on release".
+   * So a self-driven rAF loop is used here: as long as `state.interacting` is true, redraw at 16~110 ms
+   * intervals, **regardless of whether AMap calls back**.
    */
   function startInteractLoop() {
-    state.interactGap = 0;   // 每次新拖动从最激进（16 ms）开始重绘
+    state.interactGap = 0;   // each new drag starts redrawing at the most aggressive setting (16 ms)
     if (state.interactLoop) return;
     const tick = () => {
       if (!state.interacting) { state.interactLoop = 0; return; }
       state.interactLoop = requestAnimationFrame(tick);
 
-      // ① 每帧回读一次视角（即使高德没给事件，也能跟着底图走）
+      // ① Read back the view once per frame (follows the basemap even without AMap events)
       if (state.amap) {
         try {
           const c = state.amap.getCenter();
@@ -698,62 +698,62 @@ const Map3D = (function () {
           state.viewport.zoom = state.amap.getZoom();
           if (state.amap.getPitch && !state.drivingView) state.pitch = state.amap.getPitch();
           if (state.amap.getRotation && !state.drivingView) state.bearing = state.amap.getRotation();
-        } catch (e) { /* 忽略 */ }
+        } catch (e) { /* ignore */ }
       }
 
-      // ② **每帧先把上一帧整幅按相机位移平移过去**（smear），让建筑/风场与底图
-      //    **同一帧** 一起动；全量重绘按 50~100 ms 节奏另做。
-      //    这一步只要一次 drawImage（≈0.5 ms），比全量重绘（7~46 ms）便宜一个数量级，
-      //    所以即使机器慢，建筑也不会"落在底图后面"。
+      // ② **First shift the whole previous frame by the camera delta** (smear) every frame, so buildings/wind
+      //    move **in the same frame** as the basemap; full redraw runs separately at a 50~100 ms pace.
+      //    This step costs one drawImage (≈0.5 ms), an order of magnitude cheaper than a full redraw (7~46 ms),
+      //    so even on slow machines buildings never fall behind the basemap.
       smearFrame();
 
-      // ③ 全量重绘：路级细节、新暴露的边缘靠它补；节奏按实测成本自适应。
-      //    ⚠️ 下限必须是 16 ms（≈60 fps），不要再抬高到 50 ms：
-      //    实测密集区单帧只要 15 ms，抬到 50 ms 等于把拖动帧率白送给 20 fps。
+      // ③ Full redraw: fills in street-level detail and newly exposed edges; its pace adapts to measured cost.
+      //    ⚠️ The floor must stay 16 ms (≈60 fps), do not raise it to 50 ms again:
+      //    measured dense areas need only 15 ms per frame; raising it to 50 ms gives drag frame rate away to 20 fps.
       const now = performance.now();
       const fullGap = Math.max(MIN_DRAW_INTERVAL_INTERACT, state.interactGap || 0);
       if (now - state.lastFullDraw < fullGap) return;
       state.lastFullDraw = now;
       state.lastDraw = now;
-      try { draw(); } catch (e) { /* 单帧异常不打断循环 */ }
+      try { draw(); } catch (e) { /* a single frame error must not break the loop */ }
     };
     state.interactLoop = requestAnimationFrame(tick);
   }
 
-  /* ---------------------------------------------------- 平移上一帧（smear）
+  /* ---------------------------------------------------- Shift the previous frame (smear)
    *
-   * 背景：建筑/风场画在我们自己的 canvas 上，高德底图在它自己的 canvas 上。
-   * 即便相机一致，**全量重绘要 7~46 ms**，快速拖动时这一帧就花在重绘上，
-   * 浏览器合成时底图已经是新位置、我们的画布还是旧位置 —— 肉眼看就是
-   * "底图先动、建筑后跟"。
+   * Background: buildings/wind field are drawn on our own canvas, the AMap basemap on its own canvas.
+   * Even with identical cameras, **a full redraw takes 7~46 ms**, so during fast drags that frame is spent redrawing
+   * and at composite time the basemap is already at the new position while our canvas is still at the old one — visually
+   * "the basemap moves first, buildings follow later".
    *
-   * 做法：保留一份上一帧的**后备画布**（back buffer）。每帧只做一次
-   * "把后备画布按相机像素位移拷贝到主画布"（drawImage，≈1 ms），
-   * 于是主画布**每帧都在动**；真正的矢量重绘降到 60 ms 一次。
-   * 缩放/俯仰/旋转变化时不做 smear（平移近似不再成立），直接全量重绘。
+   * Approach: keep a **back buffer** of the previous frame. Each frame does one
+   * "copy the back buffer to the main canvas shifted by the camera pixel delta" (drawImage, ≈1 ms),
+   * so the main canvas **moves every frame**; real vector redraw drops to once per 60 ms.
+   * No smear on zoom/pitch/rotation changes (the translation approximation no longer holds), a full redraw is done instead.
    */
   function smearFrame() {
-    /* ⚠️ 2026-10-28：**已停用**。
-     * 上一版用它"每帧平移上一帧"来消除底图/建筑的相位差，实测副作用更糟：
-     *   · 位移按整像素取整 ⇒ 拖动时全城建筑**抖动**（一帧 1 px 的来回）；
-     *   · 图上内容整块平移，而透视下不同深度平移量并不相同 ⇒ 画面**剪切变形**；
-     *   · 平移只搬旧像素，新露出的边缘是旧内容 ⇒ 楼面被扯断/互相遮挡，
-     *     看起来就是"某些面消失"。
-     * 真正的修法是把每帧投影做成**解析精确**（单应矩阵 + 解析高度位移，见
-     * buildProjectFrame / buildHeightShiftFrame），这样每帧都是正确的几何，
-     * 也不需要"拿上一帧凑数"。所以这里直接返回。
+    /* ⚠️ 2026-10-28: **disabled**.
+     * The previous version shifted the previous frame every frame to remove basemap/building phase lag; measured side effects were worse:
+     *   · shifts rounded to whole pixels ⇒ the whole city buildings **jitter** during drags (1 px back and forth per frame);
+     *   · whole-image translation while perspective shifts differ with depth ⇒ **shear distortion**;
+     *   · panning only moves old pixels, so newly exposed edges show old content ⇒ facades tear/occlude each other,
+     *     looking like "some faces disappear".
+     * The real fix is to make per-frame projection **analytically exact** (homography + analytic height shift, see
+     * buildProjectFrame / buildHeightShiftFrame), so every frame is geometrically correct
+     * and there is no need to "pad with the previous frame". So this returns immediately.
      */
     if (!state.enableSmear) return;
     const vp = state.viewport;
     const cv = state.canvas;
     const back = state.backCanvas;
     if (!vp || !cv || !back || !state.backValid) return;
-    if (Math.abs((state.backZoom || 0) - vp.zoom) > 1e-6) return;   // 变焦 → 不近似
-    const ref = state.backRef;                                     // 上一帧参考点屏幕坐标
+    if (Math.abs((state.backZoom || 0) - vp.zoom) > 1e-6) return;   // zoom change → no approximation
+    const ref = state.backRef;                                     // previous frame reference point in screen coords
     if (!ref) return;
     const p = vp.project(REF_LON, REF_LAT);
     const dx = p.x - ref.x, dy = p.y - ref.y;
-    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;          // 没动就别动
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;          // nothing moved, do nothing
     const dpr = state.renderDpr || 1;
     const ctx = state.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -765,15 +765,15 @@ const Map3D = (function () {
     state.lastDraw = Math.max(state.lastDraw, performance.now() - 1);
   }
 
-  /* ---------------------------------------------------- 历史树木倒伏点位
+  /* ---------------------------------------------------- Historical fallen-tree points
    *
-   * 数据来源：`data/LIWANtree/24-26树木倒伏点位pj.shp`（225 点）
-   *   · 源坐标系 **EPSG:4526**（CGCS2000 / 3-degree GK zone 38，带 38 带号），
-   *     与引擎计算域、栅格**同一套**，可直接进模型；
-   *   · 网页底图是高德（GCJ-02），所以：shp →(build_trees.py)→ WGS84 JSON，
-   *     绘制时再按 `gcjShiftAt()` 加 GCJ 偏移（与建筑同一处理）。
-   * 绘制：小圆点，**黑框红内**（2026-11-18 与出图工作台统一；原来白晕+暗红环）；
-   *   225 点直接 `vp.project()`（约 0.2 ms），不必走建筑那套稀疏投影。
+   * Data source: `data/LIWANtree/24-26树木倒伏点位pj.shp` (225 points)
+   *   · source CRS **EPSG:4526** (CGCS2000 / 3-degree GK zone 38, with zone code 38),
+   *     **the same** as the engine domain and grid, so it can feed the model directly;
+   *   · the web basemap is AMap (GCJ-02), so: shp →(build_trees.py)→ WGS84 JSON,
+   *     then add the GCJ offset via `gcjShiftAt()` when drawing (same treatment as buildings).
+   * Drawing: small dots, **red fill with black outline** (unified with the map workbench on 2026-11-18; used to be white halo + dark red ring);
+   *   225 points go through `vp.project()` directly (~0.2 ms), no need for the sparse projection used by buildings.
    */
   const TREE_COLOR = '#ee4b2b';
   const TREE_R = 2.6;
@@ -796,8 +796,8 @@ const Map3D = (function () {
   }
 
   function treesShift(lon, lat) {
-    /* 与建筑、风场节点**同一个 GCJ 场**（makeGcjField）→ 三者之间 0 偏差 */
-    const field = null;      // §11.12：树点同理，走表
+    /* **The same GCJ field** (makeGcjField) as buildings and wind nodes → zero bias between them */
+    const field = null;      // §11.12: tree points likewise use the table
     if (field) {
       const tmp = [0, 0];
       field.ll(lon, lat, tmp);
@@ -818,12 +818,12 @@ const Map3D = (function () {
     const scr = state.treesScreen || (state.treesScreen = []);
     let n = 0;
     ctx.save();
-    // 2026-11-18 用户要求与出图工作台一致：**黑框红内**（红填充 + 黑描边），
-    // 去掉原来的白色光晕 —— 两处样式必须是同一个观感。
+    // 2026-11-18 user asked for consistency with the map workbench: **red fill + black outline**,
+    // removing the old white halo — both places must look the same.
     ctx.beginPath();
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
-      let w = p._g;                       // 精确 GCJ 只算一次，之后缓存
+      let w = p._g;                       // exact GCJ is computed once, then cached
       if (!w) { w = p._g = treesShift(p[0], p[1]); }
       const q = vp.project(w[0], w[1]);
       if (!(q.x > -20 && q.x < rect.width + 20
@@ -843,7 +843,7 @@ const Map3D = (function () {
     return n;
   }
 
-  /** 悬停拾取：返回最近的倒伏点（屏幕 9 px 内）。 */
+  /** Hover picking: return the nearest fallen point (within 9 px on screen). */
   function pickTree(px, py) {
     const scr = state.treesScreen;
     if (!scr || !scr.length) return null;
@@ -862,11 +862,11 @@ const Map3D = (function () {
     };
   }
 
-  /* 调试用叠加层（?diag=1）：判断"我们自己画的"与"高德底图"是否对齐。
-   * · 红色折线 = 风场数据范围（model bbox）—— 应该正好压住底图上那片区域的边界
-   * · 青色网格 = 每 1 km 一条（按我们的 project 算）—— 应该与底图的街道/地块平行等距
-   * · 黄色十字 = 屏幕中心
-   * 若红线随俯仰"整体偏移"，说明是投影问题；若红线贴合、只是楼看着飘，那是高度/明暗问题。
+  /* Debug overlay (?diag=1): check whether "what we draw" aligns with "the AMap basemap".
+   * · red polyline = wind data extent (model bbox) — should sit exactly on that area's boundary on the basemap
+   * · cyan grid = one line per 1 km (computed by our project) — should be parallel and evenly spaced with basemap streets/parcels
+   * · yellow cross = screen center
+   * If the red line shifts as a whole with pitch it is a projection problem; if it fits but buildings look floaty, it is a height/shading problem.
    */
   function drawDiag(ctx, vp, rect) {
     const meta = state.gridMeta;
@@ -888,7 +888,7 @@ const Map3D = (function () {
       ctx.lineWidth = 2;
       ctx.stroke();
     }
-    // 1 km 网格（以视口中心为原点）
+    // 1 km grid (origin at viewport center)
     const km = 1000;
     const lat0 = vp.center[1];
     const dLat = km / 110540;
@@ -907,7 +907,7 @@ const Map3D = (function () {
       ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y);
     }
     ctx.stroke();
-    // 屏幕中心十字
+    // screen center cross
     ctx.strokeStyle = 'rgba(255,220,0,0.95)';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -916,7 +916,7 @@ const Map3D = (function () {
     ctx.moveTo(rect.width / 2, rect.height / 2 - 18);
     ctx.lineTo(rect.width / 2, rect.height / 2 + 18);
     ctx.stroke();
-    // 已知地标校准点：投影正确时，这些叉号应压住底图上同名地标
+    // Known landmark calibration points: with a correct projection these crosses should cover same-name landmarks on the basemap
     const LM = [
       ['广州站', 113.26440, 23.12910],
       ['广州塔', 113.32450, 23.10640],
@@ -948,23 +948,23 @@ const Map3D = (function () {
     const rect = host.getBoundingClientRect();
     vp.setSize(rect.width, rect.height);
 
-    // 带底图时每帧只采样 3 次高德的 lngLatToContainer，拟合仿射给全部顶点用
-    // （逐顶点调用它是带底图帧率偏低的主因，见 fitAffine 的说明）
+    // With a basemap, sample AMap lngLatToContainer only 3 times per frame and fit an affine for all vertices
+    // (calling it per vertex is the main cause of low frame rate with a basemap, see fitAffine)
     if (vp.fitAffine) vp.fitAffine();
 
     const cv = state.canvas;
     const ctx = state.ctx;
-    // ★ 渲染分辨率 = 上限 × 自适应倍率。
-    //   上限：静止 1.5×、交互中 1.0×（见下）。
-    //   自适应倍率 dynScale ∈ [0.6, 1]：按上一帧的实际绘制耗时自动升降。
-    //   目的很直接 —— **宁可略糊，也别掉帧**：低配机器上自动降到 0.6×，
-    //   有富余时再逐步升回满倍率。实测重绘耗时是随视角剧烈变化的
-    //   （区级 7 ms、街区 28 ms、密集高楼区更高），固定倍率必然在某一档吃亏。
-    // 【2026-12-01】交互期渲染倍率 1.0 → 0.85：
-    //   无 GPU 的机器上画布填充是主要成本，实测帧率几乎与像素数成反比
-    //   （1920×1080 拖拽 42 fps / 1366×768 50 fps / 1280×720 56 fps）。
-    //   交互中降到 0.85 可省约 28% 像素，松手后立刻回到全分辨率重画，
-    //   拖拽时的轻微软化肉眼几乎无感。设回 1.0 即可恢复原状。
+    // ★ Render resolution = cap × adaptive factor.
+    //   Cap: 1.5× when idle, 1.0× while interacting (see below).
+    //   Adaptive factor dynScale ∈ [0.6, 1]: raised/lowered from the previous frame actual draw cost.
+    //   The goal is simple — **better slightly blurry than dropping frames**: on low-end machines it drops to 0.6×
+    //   and climbs back to full scale when there is headroom. Measured redraw cost varies sharply with the view
+    //   (district 7 ms, block 28 ms, dense high-rise even higher), so a fixed scale always loses somewhere.
+    // 【2026-12-01】interaction render scale 1.0 → 0.85:
+    //   on machines without a GPU canvas fill is the main cost; measured frame rate is nearly inverse to pixel count
+    //   (1920×1080 drag 42 fps / 1366×768 50 fps / 1280×720 56 fps).
+    //   Dropping to 0.85 while interacting saves ~28% of pixels; on release it redraws at full resolution at once,
+    //   and the slight softness during drags is barely noticeable. Set it back to 1.0 to restore the old behavior.
     const INTERACT_RENDER_SCALE = window.__dbgRenderScale || 0.85;
     const targetDpr = (state.interacting ? INTERACT_RENDER_SCALE
                                         : state.maxRenderDpr) * state.dynScale;
@@ -979,15 +979,15 @@ const Map3D = (function () {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, rect.width, rect.height);
 
-    // 按当前缩放级别选精度档（LOD），并记进 info()/徽标供观察
+    // Pick the LOD tier for the current zoom and record it in info()/the badge for inspection
     state.lod = lodForZoom(vp.zoom);
 
-    // 顺序很重要：风场贴地先画，建筑体块后画 —— 建筑自然压住身后的风场。
-    // 同时记分段耗时：调性能时这是唯一的依据（实测建筑层是主要开销）。
+    // Order matters: draw the ground-hugging wind field first, building volumes after — buildings naturally cover the wind field behind them.
+    // Also record per-stage timing: it is the only basis when tuning performance (measurements show the building layer dominates).
     //
-    // 【2026-12-03】三层绘制交给渲染后端（renderer.js）：canvas2d 后端就是原来的
-    //   drawCells → drawBuildings → drawTrees（同顺序、同函数），WebGL 后端（P2）
-    //   会换成纹理/网格批次，接口不变。
+    // 【2026-12-03】The three layers are delegated to the render backend (renderer.js): the canvas2d backend is the old
+    //   drawCells → drawBuildings → drawTrees (same order, same functions); the WebGL backend (P2)
+    //   will swap in texture/mesh batches with the interface unchanged.
     const t0 = performance.now();
     let layers = null;
     if (state.backend) {
@@ -996,7 +996,7 @@ const Map3D = (function () {
       state.drawnBuildings = layers.buildings;
       state.drawnTrees = layers.trees;
     } else {
-      // 兜底：没有 Renderer（老页面缓存）时按原逻辑画
+      // fallback: without Renderer (stale page cache) draw the old way
       state.drawnCells = state.showWind ? drawCells(ctx, vp, rect) : 0;
       state.drawnBuildings = state.showBuildings ? drawBuildings(ctx, vp, rect) : 0;
       state.drawnTrees = state.showTrees ? drawTrees(ctx, vp, rect) : 0;
@@ -1015,18 +1015,18 @@ const Map3D = (function () {
                    frameMs: Math.round(t3 - t0) };
     state.drawCount = (state.drawCount || 0) + 1;
 
-    // 自适应分辨率：用指数滑动平均跟踪"本帧花了多少毫秒"，据此调下一帧的倍率。
-    // 降档阈值 20 ms（给"高德自身渲染 + 双画布合成"留出余量，保证总帧率 ≥30 fps）；
-    // 升档阈值 12 ms（说明有明显富余，可以逐步把清晰度加回来）。
-    // 提升时步长小（0.05）、衰减时步长大（0.1），避免在阈值附近来回抖。
+    // Adaptive resolution: track "how many ms this frame took" with an EMA and adjust the next frame scale.
+    // Downscale threshold 20 ms (leaves headroom for AMap's own rendering + dual-canvas compositing, keeping total ≥30 fps);
+    // Upscale threshold 12 ms (clear headroom, so sharpness can be added back gradually).
+    // Small step up (0.05), larger step down (0.1), to avoid oscillating around the threshold.
     const cost = t3 - t0;
     state.frameEma = state.frameEma ? state.frameEma * 0.6 + cost * 0.4 : cost;
-    // 交互中的重绘间隔自适应：贵就退让，便宜就加快。
+    // Adaptive redraw interval during interaction: back off when costly, speed up when cheap.
     //
-    // 【2026-12-03 真机反馈修正】带底图时上限从 110 ms 压到 **33 ms（≈30 fps）**。
-    //   原因：底图由高德按 60 fps 自己动，我们的叠加层如果退让到 110 ms（≈9 fps），
-    //   两者就会明显错位 —— 用户看到的就是"城市模型悬空、不跟手，松手才归位"。
-    //   宁可掉几帧，也不能让图层和底图脱节。
+    // 【2026-12-03 on-device feedback fix】with a basemap the cap drops from 110 ms to **33 ms (≈30 fps)**.
+    //   Reason: the basemap moves at 60 fps on its own; if our overlay backs off to 110 ms (≈9 fps)
+    //   the two visibly desync — exactly "the city model floats, does not follow, and snaps back on release".
+    //   Better to drop a few frames than to let the layers and basemap desync.
     if (state.interacting && state.hasBasemap) {
       const gap = state.interactGap || INTERACT_GAP_MIN;
       const cap = 33;
@@ -1042,22 +1042,22 @@ const Map3D = (function () {
       state.dynScale = Math.min(1, state.dynScale + 0.05);
     }
 
-    // 通知外部"这一帧画完了"。底图在初始化后会继续动几下（fitBounds/setZoom），
-    // 徽标如果只在初始化时取一次，就会停在中途的旧数字上。
-    // 调试：?diag=1 画出"数据范围框 + 1km 网格 + 中心十字"，用来肉眼判断叠加层与底图是否对齐
+    // Notify the outside that "this frame is done". After init the basemap keeps moving a bit (fitBounds/setZoom),
+    // so a badge read only at init would stay on a stale mid-way number.
+    // Debug: ?diag=1 draws "data extent box + 1km grid + center cross" for eyeballing overlay vs. basemap alignment
     if (state.diag) drawDiag(ctx, vp, rect);
 
     if (state.drawCb) state.drawCb();
 
-    // 把这一帧存进后备画布，供拖动时"平移上一帧"用（见 smearFrame 的说明）
+    // Store this frame in the back buffer for "shift the previous frame" during drags (see smearFrame)
     //
-    // 【2026-12-01】smear 已停用（`enableSmear` 从未置位，见 smearFrame 的说明），
-    // 这一步就变成**纯浪费**：每帧一次整幅 clearRect + drawImage（2 MP 软件光栅下
-    // 数毫秒），还常驻一张与主画布同尺寸的 canvas（8 MB）。只在 smear 真正启用时才做。
+    // 【2026-12-01】smear is disabled (`enableSmear` is never set, see smearFrame),
+    // so this step is **pure waste**: a full clearRect + drawImage per frame (several ms on 2 MP software raster
+    // rendering), plus a permanent same-size canvas (8 MB). Only done when smear is actually enabled.
     if (state.enableSmear) syncBackBuffer(vp);
   }
 
-  /** 主画布 → 后备画布（整幅拷贝，一次 drawImage，≈0.5 ms） */
+  /** Main canvas → back buffer (full copy, one drawImage, ≈0.5 ms) */
   function syncBackBuffer(vp) {
     const cv = state.canvas;
     if (!cv || !cv.width) return;
@@ -1080,13 +1080,13 @@ const Map3D = (function () {
     state.backValid = true;
   }
 
-  /* ---------------------------------------------------- 风场金字塔
+  /* ---------------------------------------------------- Wind pyramid
    *
-   * 逐格数据是 659×878 ≈ 58 万个点。缩小到区级时每帧要对几十万个格子
-   * 求均值取色（实测 10–25 ms，是拖动卡顿的另一半来源）。
-   * 这里在**加载时**一次性算好 2×2、4×4、8×8… 的均值金字塔，
-   * 之后每帧每块只读一个数 —— 这一步从"每帧几十万次"变成"一次几毫秒"。
-   * 用均值而不是最大值：风场要看形态，取最大会让画面变麻点。
+   * Per-cell data is 659×878 ≈ 580k points. Zoomed out to district level, every frame would average hundreds of thousands
+   * of cells for color (measured 10–25 ms, the other half of drag stutter).
+   * So a 2×2, 4×4, 8×8… mean pyramid is computed once **at load time**,
+   * and afterwards each block reads one number per frame — from "hundreds of thousands per frame" to "a few ms once".
+   * Mean rather than max: the wind field shape matters; using max turns the image into speckles.
    */
   function buildPyramid() {
     const data = state.gridData, meta = state.gridMeta;
@@ -1104,7 +1104,7 @@ const Map3D = (function () {
             const off = (y0 + dy) * cw;
             for (let dx = 0; dx < 2 && x0 + dx < cw; dx++) {
               const v = cur[off + x0 + dx];
-              if (v === v) { s += v; n++; }        // NaN 自身不相等
+              if (v === v) { s += v; n++; }        // NaN is not equal to itself
             }
           }
           out[j * nw + i] = n ? s / n : NaN;
@@ -1117,23 +1117,23 @@ const Map3D = (function () {
     console.info('[map3d] 风场金字塔已建立，层数', levels.length);
   }
 
-  /* ---------------------------------------------------- 视野包围盒
+  /* ---------------------------------------------------- View bounds
    *
-   * ⚠️ 必须取屏幕**四角**反算出来的包围盒。
-   * 旧实现只反算左上与右下两个角，而俯仰（pitch>0）时可见地面是个梯形：
-   * 最西、最东的点落在**左下 / 右下**角，只取对角线两端会把左右两条边
-   * 整片裁掉——实测风场因此只画出中间一小块。
+   * ⚠️ The bounding box must be derived from all **four corners** of the screen.
+   * The old implementation only inverse-projected top-left and bottom-right, but with pitch (pitch>0) the visible ground is a trapezoid:
+   * the westernmost and easternmost points fall on the **bottom-left / bottom-right** corners; using only the diagonal ends clips both side edges
+   * entirely — measured: the wind field then drew only a small patch in the middle.
    */
   function viewBounds(vp, rect) {
-    /* 【2026-12-03】高德模式优先用地图自己的 getBounds()。
+    /* 【2026-12-03】In AMap mode prefer the map's own getBounds().
      *
-     * 报障：高俯仰（50°+）时大片建筑"消失得太快"，而同区域的树点还在 —— 说明是
-     * 建筑的裁剪范围算小了。原因：下面这套"容器四角反投影"在俯仰很大时，
-     * 高德的 containerToLngLat 对靠近地平线的点会返回 null/无效值，我们跳过无效点后
-     * 得到的包围盒比实际可视范围小，于是把远处/近处的楼裁掉了。
-     * getBounds() 是高德按**可视梯形**算的，俯仰下也正确；再留 12% 余量防边界抖动。
+     * Bug report: at high pitch (50°+) whole groups of buildings "disappear too fast" while tree points in the same area remain — meaning the
+     * building clip range was computed too small. Cause: with the container-corner inverse projection below at high pitch,
+     * AMap's containerToLngLat returns null/invalid values for points near the horizon; after skipping the invalid points
+     * the resulting box is smaller than the actual visible range, clipping far/near buildings.
+     * getBounds() is computed from AMap's **visible trapezoid** and is correct under pitch; add 12% padding against boundary jitter.
      *
-     * 树点不经这里裁剪，所以它们还在 —— 这也是定位这个 bug 的关键线索。
+     * Tree points are not clipped here, which is why they remained — the key clue for locating this bug.
      */
     if (vp.kind === 'amap' && vp.amap && vp.amap.getBounds) {
       try {
@@ -1145,7 +1145,7 @@ const Map3D = (function () {
         const padLat = Math.abs(north - south) * 0.12 + 1e-4;
         return { west: west - padLon, east: east + padLon,
                  south: south - padLat, north: north + padLat };
-      } catch (e) { /* 退回四角法 */ }
+      } catch (e) { /* fall back to the four-corner method */ }
     }
 
     const pts = [vp.unproject(0, 0), vp.unproject(rect.width, 0),
@@ -1159,22 +1159,22 @@ const Map3D = (function () {
       if (p[1] < south) south = p[1];
       if (p[1] > north) north = p[1];
     }
-    // 再留一点余量：高俯仰时四角反投影本身就可能偏小
+    // Keep some margin: at high pitch the four-corner inverse projection itself can come out small
     const padLon = (east - west) * 0.12, padLat = (north - south) * 0.12;
     return { west: west - padLon, east: east + padLon,
              south: south - padLat, north: north + padLat };
   }
 
-  const TARGET_BLOCK_PX = 5.0;      // 每个绘制块的目标屏幕边长（像素）
-                                    // 太小 → 块数爆炸（中间缩放级别可达 2.5 万块）；
-                                    // 5 px 时风场仍然看不出马赛克，因为块内是均值色。
-  const MAX_BLOCKS_PER_FRAME = 400000;   // 每帧最多画多少**块**（不是格）。
-                                    // blockStep 保证每块 ≥5 px，所以块数只由视口
-                                    // 面积决定（1280×720 中间级别实测约 2 万块），
-                                    // 4K 屏 × 25 px² 的理论上限也只有 ~33 万。
-                                    // 这里留出余量，同时挡住异常窗口。
+  const TARGET_BLOCK_PX = 5.0;      // target on-screen edge length per draw block (pixels)
+                                    // too small → block count explodes (up to 25k blocks at mid zoom);
+                                    // at 5 px the wind field shows no visible mosaic because blocks use mean colors.
+  const MAX_BLOCKS_PER_FRAME = 400000;   // max **blocks** (not cells) drawn per frame.
+                                    // blockStep guarantees ≥5 px per block, so block count depends only on viewport
+                                    // area (measured ~20k blocks at 1280×720 mid zoom),
+                                    // and a 4K screen × 25 px² has a theoretical cap of only ~330k.
+                                    // This leaves margin and guards against abnormal windows.
 
-  /** 一格在屏幕上不足 TARGET_BLOCK_PX 时，把 2ⁿ×2ⁿ 格并成一个绘制块。 */
+  /** When a cell is smaller than TARGET_BLOCK_PX on screen, merge 2ⁿ×2ⁿ cells into one draw block. */
   function blockStep(cellPx) {
     if (!(cellPx > 0) || cellPx >= TARGET_BLOCK_PX) return 1;
     let s = 1;
@@ -1182,19 +1182,19 @@ const Map3D = (function () {
     return s;
   }
 
-  /** 风场：分块 + **每块四角做真实投影** + 画四边形。
+  /** Wind field: blocking + **real projection of each block's four corners** + quad drawing.
    *
-   * 【为什么不能像旧实现那样"逐列取一次 x / 逐行取一次 y"】
-   * 那套写法默认投影是可分离的（x 只依赖经度、y 只依赖纬度）——
-   * 在正俯视的墨卡托下成立，但高德一旦俯仰（pitch>0）就是透视投影：
-   * 屏幕 x 同时受纬度影响，越靠画面上方格子越"挤"。用某一行的 x
-   * 套到所有行上，整片风场就会错位、缩小、形状走样。
-   * 现在每块的四角都真投影一次，块内按四边形填充：
-   * 投影调用数 ≈ 块数（约 1e4），既准确又快。
+   * 【Why not "one x per column / one y per row" as in the old implementation】
+   * That assumes the projection is separable (x depends only on longitude, y only on latitude) —
+   * true for top-down Mercator, but once AMap is pitched (pitch>0) it is a perspective projection:
+   * screen x also depends on latitude, and cells get more "squeezed" toward the top of the view. Taking one row x
+   * for all rows makes the whole wind field shift, shrink and distort.
+   * Now each block's four corners are really projected and the block is filled as a quad:
+   * projection calls ≈ block count (~1e4), both accurate and fast.
    *
-   * 【为什么要分块聚合】
-   * 缩小到 12 级时一格只有 0.4 px，逐格画既慢又糊成一片麻点。
-   * 按块取**有效格均值**上色，形态清楚、颜色连续，读数也不失真。
+   * 【Why aggregate into blocks】
+   * At zoom 12 a cell is only 0.4 px; drawing per cell is slow and blurs into speckles.
+   * Coloring by **mean of valid cells** per block keeps shapes clear, colors continuous and readings undistorted.
    */
   function drawCells(ctx, vp, rect) {
     const meta = state.gridMeta;
@@ -1203,19 +1203,19 @@ const Map3D = (function () {
 
     const w = meta.width, h = meta.height;
     const gcj = useGcj();
-    // ★ 若后端给了 ctrl_gcj，(i,j) 已直接是 GCJ 坐标 —— 不能再叠加表偏移
-    // 见下：（i,j）→ 共享 GCJ 场，不再叠任何偏移表
-    const useCtrlGcj2 = true;   // (i,j) 现在直接走共享 GCJ 场，表偏移一律不用
+    // ★ If the backend provided ctrl_gcj, (i,j) is already GCJ — do not add table offsets again
+    // see below: (i,j) → shared GCJ field, no offset table added anymore
+    const useCtrlGcj2 = true;   // (i,j) now uses the shared GCJ field directly; table offsets are never used
     const dLon = (gcj && meta.gcj_dlon) ? meta.gcj_dlon : null;
     const dLat = (gcj && meta.gcj_dlat) ? meta.gcj_dlat : null;
     const sp = cellSpacing(meta);
     const midLat = (meta.south + meta.north) / 2;
 
     const b = viewBounds(vp, rect);
-    // ⚠️ 视野包围盒是**底图基准**（高德=GCJ-02），而网格数据是 WGS84。
-    //    必须先把包围盒换算回 WGS84 再算可见窗口，否则窗口会整体偏移
-    //    半个街区（约 540 m ≈ 36 格），结果是风场西/北边缘被整条裁掉 ——
-    //    表现就是"风场范围和建筑对不上"。
+    // ⚠️ View bounds are in **basemap datum** (AMap = GCJ-02), while grid data is WGS84.
+    //    The box must be converted back to WGS84 before computing the visible window, otherwise it shifts
+    //    by half a block (~540 m ≈ 36 cells), clipping the entire west/north edge of the wind field —
+    //    showing up as "wind field extent does not match buildings".
     const shC = useGcj()
       ? gcjShiftAt((b.west + b.east) / 2, (b.north + b.south) / 2, meta) : null;
     const bb = shC
@@ -1229,30 +1229,30 @@ const Map3D = (function () {
     const i1 = Math.min(w - 1, Math.ceil((bb.east - meta.west) / sp.lon) + 1);
     if (j1 < j0 || i1 < i0) return 0;
 
-    // 一格在屏幕上大约几像素 → 决定分块大小
+    // Approximate on-screen pixels per cell → determines block size
     const pA = vp.project(meta.west, midLat);
     const pB = vp.project(meta.west + sp.lon, midLat);
     const cellPx = Math.abs(pB.x - pA.x) || 0.5;
     let step = blockStep(cellPx);
-    // 【2026-10-28】交互中（拖动/缩放）风场再粗一档：风场是低频色块，
-    // 粗一档肉眼几乎无差别，但填充/投影次数降 3~4 倍（实测 windMs 6 → 2 ms），
-    // 把主线程让给建筑层。松手 260 ms 后按全精度重画。
+    // 【2026-10-28】During interaction (drag/zoom) the wind field goes one step coarser: it is a low-frequency color layer,
+    // one step coarser looks nearly identical but cuts fill/projection counts 3~4× (measured windMs 6 → 2 ms),
+    // freeing the main thread for the building layer. Full precision returns 260 ms after release.
     if (state.interacting) step *= (window.__dbgWindStep || 2);
 
-    // ⚠️ 护栏必须卡**分块数**，不能卡原始格数；超限时要**并更大的块**，
-    //    绝不能丢弃整片风场。曾经卡的是原始格数（阈值 90 万），结果 150°/120°
-    //    这类**斜向档**的栅格（1038×1061 ≈ 110 万格，轴向档是 582 千格）一上来
-    //    就 > 阈值 → drawCells 直接 return 0，页面显示"数据已载但实绘 0 个"，
-    //    风场整片消失。块内取的是均值、绘制循环遍历块边界（nu×nv），所以每帧
-    //    真实工作量 ≈ 可见格数 / step²；blockStep 已保证每块 ≥5 px，这里只是在
-    //    极端情况下再粗一档，保证"宁可糊一点，也一定要画出来"。
+    // ⚠️ The guard must limit **block count**, not raw cell count; when over the limit, **merge larger blocks**,
+    //    never drop the whole wind field. The guard once limited raw cells (900k threshold), so 150°/120°
+    //    **diagonal** grids (1038×1061 ≈ 1.1M cells vs. 582k for axial ones) immediately
+    //    exceeded it → drawCells returned 0 and the page showed "data loaded but 0 drawn",
+    //    and the whole wind field vanished. Blocks use means and the draw loop walks block boundaries (nu×nv), so per-frame
+    //    real work ≈ visible cells / step²; blockStep already guarantees ≥5 px per block, so this only
+    //    goes one step coarser in extreme cases — "rather blurrier than missing".
     const winCells = (j1 - j0 + 1) * (i1 - i0 + 1);
     while (step < 64 && winCells / (step * step) > MAX_BLOCKS_PER_FRAME) step *= 2;
     if (winCells / (step * step) > MAX_BLOCKS_PER_FRAME) return 0;
 
-    // 节点（块边界）的格网下标。
-    // 起点对齐到 step 的整数倍，这样每块正好落在风场金字塔的一个格子上
-    // （见 buildPyramid），绘制时每块只读一个数。
+    // Grid indices of nodes (block boundaries).
+    // Start aligned to a multiple of step so each block lands exactly on one pyramid cell
+    // (see buildPyramid); drawing then reads one number per block.
     const i0a = Math.floor(i0 / step) * step;
     const j0a = Math.floor(j0 / step) * step;
     const nodeI = [], nodeJ = [];
@@ -1264,11 +1264,11 @@ const Map3D = (function () {
     if (nu < 2 || nv < 2) return 0;
     const lv = (step > 1 && state.pyramid) ? state.pyramid[Math.log2(step) | 0] : null;
 
-    // 每个节点的真实屏幕坐标
+    // Real screen coordinates of every node
     const X = new Float64Array(nu * nv), Y = new Float64Array(nu * nv);
     const rowLat = new Float64Array(nv);
     const mapper = makeGridMapper(meta);
-    const gcjF = makeGcjField(meta);      // 三层共用的 GCJ 场
+    const gcjF = makeGcjField(meta);      // GCJ field shared by all three layers
     const gcjTmp = [0, 0];
     const ll = [0, 0];
     for (let v = 0; v < nv; v++) {
@@ -1277,8 +1277,8 @@ const Map3D = (function () {
       for (let u = 0; u < nu; u++) {
         const i = nodeI[u];
         const ii = Math.min(i, w - 1);
-        if (false && gcjF) {     // §11.12：GCJ 走表，不用 ctrl_gcj
-          gcjF.at(i, j, gcjTmp);       // ★ 直接用共享场：与建筑/树点同一个函数
+        if (false && gcjF) {     // §11.12: GCJ uses tables, not ctrl_gcj
+          gcjF.at(i, j, gcjTmp);       // ★ use the shared field directly: same function as buildings/trees
           ll[0] = gcjTmp[0]; ll[1] = gcjTmp[1];
         } else {
           if (FRAME_MODE === "legacy") {
@@ -1297,7 +1297,7 @@ const Map3D = (function () {
       }
     }
 
-    // 逐行的"屏幕像素/米"（透视下随距离变化）——建筑高度换算要用同一套
+    // Per-row "screen pixels per meter" (varies with distance under perspective) — building height conversion needs the same set
     const uMid = Math.max(0, Math.min(nu - 2, Math.floor((nu - 1) / 2)));
     const rows = [];
     for (let v = 0; v < nv; v++) {
@@ -1309,8 +1309,8 @@ const Map3D = (function () {
     }
     state.pxPerMeterRows = rows;
 
-    // 先画到离屏画布（不透明 → 相邻块之间不会出现发丝缝），
-    // 再整体按 alpha 合成一次。逐块设 alpha 会让接缝叠加成暗线。
+    // Draw to an offscreen canvas first (opaque → no hairline seams between adjacent blocks),
+    // then composite once with alpha. Setting alpha per block makes seams stack into dark lines.
     const wc = ensureWindCanvas(rect);
     if (!wc) return 0;
     const wctx = wc.ctx;
@@ -1319,7 +1319,7 @@ const Map3D = (function () {
     wctx.setTransform(wc.dpr, 0, 0, wc.dpr, 0, 0);
 
     let blocks = 0, cells = 0;
-    // 方位角接近 0 时块近似矩形 → 可用 fillRect 快路径（见下）
+    // With bearing near 0 blocks are nearly rectangles → the fillRect fast path applies (see below)
     const axisAligned = Math.abs(state.bearing) < 5;    for (let v = 0; v < nv - 1; v++) {
       const jA = nodeJ[v], jB = nodeJ[v + 1];
       if (jB <= jA) continue;
@@ -1327,7 +1327,7 @@ const Map3D = (function () {
         const iA = nodeI[u], iB = nodeI[u + 1];
         if (iB <= iA) continue;
 
-        // 取值：整块直接读金字塔；最后的边缘残块现场求均值
+        // Sampling: whole blocks read the pyramid directly; edge remainders are averaged on the spot
         let mean, n;
         const full = (iB - iA === step) && (jB - jA === step)
                   && (iA % step === 0) && (jA % step === 0);
@@ -1351,11 +1351,11 @@ const Map3D = (function () {
         }
         if (!Number.isFinite(mean)) continue;
 
-        // 轴对齐时把矩形按**颜色**分桶，循环结束后每色只发一次 fill。
-        // 风场是平铺的地面图层、块与块之间没有遮挡关系 —— 顺序无关，
-        // 所以批量填充在这里是完全安全的（建筑层就不行，那是画家算法）。
-        // 实测中间缩放级别有 2 万多个块，逐块 fillRect 要 9–13 ms，
-        // 分桶后降到 2–3 ms。
+        // When axis-aligned, bucket rects by **color** so each color issues one fill after the loop.
+        // The wind field is a flat ground layer with no occlusion between blocks — order does not matter,
+        // so batched filling is completely safe here (not for the building layer — that uses painter's algorithm).
+        // Measured at mid zoom with 20k+ blocks, per-block fillRect takes 9–13 ms;
+        // bucketing brings it down to 2–3 ms.
         const k = rampIndex(mean * state.gustFactor);
         if (axisAligned) {
           windRect(k, Math.min(X[v * nu + u], X[v * nu + u + 1], X[(v + 1) * nu + u], X[(v + 1) * nu + u + 1]),
@@ -1378,7 +1378,7 @@ const Map3D = (function () {
       }
     }
 
-    // 按颜色分桶一次性填充（顺序无关，见循环里的说明）
+    // Fill color buckets in one pass (order-independent, see the loop notes)
     if (state.windBuckets) {
       for (const [k, bk] of state.windBuckets) {
         if (!bk.n) continue;
@@ -1401,10 +1401,10 @@ const Map3D = (function () {
     return cells;
   }
 
-  /** 离屏画布：风场先画这里，再整体合成，避免半透明接缝。 */
+  /** Offscreen canvas: draw the wind field here first, then composite once, avoiding translucent seams. */
   function ensureWindCanvas(rect) {
-    // 【2026-12-01】试过交互中把离屏画布降到 0.6 倍以省合成成本 —— **实测反而更慢**
-    // （软件光栅下放大插值比重绘更贵：DPR2 拖拽 41.4 → 35.8 fps），已回退。
+    // 【2026-12-01】Tried dropping the offscreen canvas to 0.6× during interaction to save compositing cost — **measured slower**
+    // (upscaling interpolation costs more than redrawing under software rasterization: DPR2 drag 41.4 → 35.8 fps), reverted.
     const dpr = state.renderDpr || Math.min(window.devicePixelRatio || 1,
                                             state.maxRenderDpr);
     const wantW = Math.max(1, Math.round(rect.width * dpr));
@@ -1422,8 +1422,8 @@ const Map3D = (function () {
     return { cv, ctx: state.windCtx, dpr };
   }
 
-  /** 某纬度处的"屏幕像素/米"。透视下越远越小，建筑高度必须按它换算，
-   *  否则整片城市会像一样高的火柴棍。 */
+  /** "Screen pixels per meter" at a latitude. Under perspective it shrinks with distance, and building heights must use it,
+   *  otherwise the whole city looks like matchsticks of equal height. */
   function pxPerMeterAt(lat, rows, vp) {
     if (!rows || rows.length < 2) {
       return 1 / Math.max(0.01, vp.metersPerPixel());
@@ -1441,36 +1441,36 @@ const Map3D = (function () {
     return a.pxPerMeter + (b.pxPerMeter - a.pxPerMeter) * t;
   }
 
-  /** 透视挤出的**参考高度**（米）。
+  /** **Reference height** for perspective extrusion (meters).
    *
-   *  做法：不去反推高德的相机模型（没有权威的 FOV/相机高度），而是用
-   *  `buildHeightShiftFrame()` 在稀疏网格上**真实采样**"抬高 60 m"后的屏幕位移，
-   *  建筑按 h/60 线性取用。因此这个常量只影响采样点的数值条件，不影响正确性：
-   *  60 m 在荔湾绝大多数街区都是常见高度，位移量适中、线性外推误差小。
+   *  Approach: instead of reverse-engineering AMap's camera model (no authoritative FOV/camera height), use
+   *  `buildHeightShiftFrame()` to **really sample** the screen shift of "raised 60 m" on a sparse grid,
+   *  and buildings scale it linearly by h/60. So this constant only affects numerical conditioning of the samples, not correctness:
+   *  60 m is a common height in most Liwan blocks, giving moderate shifts and small linear extrapolation error.
    */
   const HEIGHT_SHIFT_REF_M = 60;
 
-  /** 稀疏采样"抬高 refH 米"带来的屏幕位移场（dx, dy，像素）。
+  /** Screen shift field (dx, dy, pixels) from sparsely sampling "raise by refH meters".
    *
-   *  为什么需要它（2026-09-28 实测）：
-   *  建筑原本按**屏幕空间纯竖直位移**挤出 —— `y顶 = y底 − h·sin(pitch)/米每像素`，
-   *  这等价于假设相机在无穷远（正交投影）。但底图是真透视：
-   *  zoom 15 时相机离地仅 ~7 km，俯仰 50° 下一栋 100 m 的楼顶端真实要上升
-   *  **118 px**，正交算法只给 87 px（少 26%）。被压矮之后，楼体与它的落地点
-   *  在视觉上脱开 —— 用户看到的"建筑像贴纸浮在斜面上、不贴底图"就是这个。
+   *  Why it is needed (measured 2026-09-28):
+   *  Buildings used to be extruded by a **purely vertical screen-space shift** — `y_top = y_bottom − h·sin(pitch)/metersPerPixel`,
+   *  which assumes the camera is at infinity (orthographic projection). But the basemap is true perspective:
+   *  at zoom 15 the camera is only ~7 km above ground; at 50° pitch a 100 m building top really rises
+   *  **118 px**, while the orthographic algorithm gives 87 px (26% less). Once flattened, the building volume and its ground footprint
+   *  visually detach — exactly the "buildings look like stickers floating on a slope, not attached to the basemap" users saw.
    *
-   *  用真实投影采样而不是解析公式的好处：横向与纵向位移**一次全拿到**，
-   *  且与底图严格一致（`Map3D.debugAlign()` 已证明同一投影误差为 0）。
+   *  Benefit of real projection sampling over an analytic formula: horizontal and vertical shifts are **obtained at once**,
+   *  and strictly match the basemap (`Map3D.debugAlign()` proved zero error for the same projection).
    */
   function buildHeightShiftFrame(vp, bounds, ng, refH) {
-    /* ⚠️ 2026-10-28 重写：网格采样 → **用同一个单应矩阵解析求差**
+    /* ⚠️ 2026-10-28 rewrite: grid sampling → **analytic difference using the same homography**
      *
-     * "抬高 refH 米"在这套近似里 = 地面点向北移动 refH/111320 度。
-     * 旧实现也是这么做的，但它在经纬网格上采样、网格跟着视野走 ⇒
-     * 采样点每帧都变 ⇒ **竖向位移场逐帧抖动**（楼的高度忽高忽低、侧墙歪斜、
-     * 相邻楼面互相遮挡"看起来像面消失了"）。
-     * 现在直接用投影函数的解析式做差：位移 = project(lat - dLat) − project(lat)，
-     * 与采样网格无关，任意相机角度都光滑且稳定。
+     * "Raise by refH meters" in this approximation = ground point moves north by refH/111320 degrees.
+     * The old implementation did the same but sampled on a lon/lat grid that followed the view ⇒
+     * sample points changed every frame ⇒ **the vertical shift field jittered per frame** (building heights flickering, side walls skewed,
+     * adjacent facades occluding each other so "faces look like they vanish").
+     * Now the analytic projection is differenced directly: shift = project(lat - dLat) − project(lat),
+     * independent of any sampling grid, smooth and stable at any camera angle.
      */
     const project = buildProjectFrame(vp, bounds, ng);
     const dLat = refH / 111320;
@@ -1484,39 +1484,39 @@ const Map3D = (function () {
     };
   }
 
-  /* ---------------------------------------------------- 投影框架
+  /* ---------------------------------------------------- Projection frame
    *
-   * 【为什么建筑顶点不能逐个调用高德投影】
-   * 高德模式下 vp.project() 走的是 map.lngLatToContainer()，每次都要
-   * new AMap.LngLat / new AMap.Pixel —— 一帧十几万个顶点就是十几万次
-   * 对象分配 + 地图内部换算。实测反推：风场 9,200 次投影 7.3 ms，
-   * 建筑层正好卡在 ~82 ms，几乎全是这里花掉的。
-   * 投影本身是光滑的，所以只在 16×16 稀疏网格上取真实投影，
-   * 建筑顶点走双线性插值（误差远小于 1 px）：
-   * 高德投影调用量 10 万 → 289。
+   * 【Why building vertices cannot call AMap projection one by one】
+   * In AMap mode vp.project() goes through map.lngLatToContainer(), which allocates
+   * new AMap.LngLat / new AMap.Pixel on every call — 100k+ vertices per frame means 100k+
+   * object allocations + internal map conversions. Measured by back-calculation: 9,200 wind field projections 7.3 ms,
+   * while the building layer sits at ~82 ms, almost all spent here.
+   * The projection itself is smooth, so real projections are taken on a 16×16 sparse grid only,
+   * and building vertices use bilinear interpolation (error far below 1 px):
+   * AMap projection calls drop from 100k to 289.
    */
   function buildProjectFrame(vp, bounds, ng) {
-    /* ⚠️ 2026-10-28 重写：双线性网格 → **单应矩阵（homography）**
+    /* ⚠️ 2026-10-28 rewrite: bilinear grid → **homography**
      *
-     * 旧实现：在经纬度网格上取真实投影，然后双线性插值。问题有两个：
-     *   1. 网格跟着视野走 ⇒ 插值误差每帧都在变 ⇒ 拖动时全城建筑**抖动**；
-     *   2. 俯仰（透视）下地面投影不是双线性 ⇒ 顶点被**剪切**（楼歪、面重叠遮挡）。
-     * 而"平面 + 透视相机"的屏幕坐标对世界坐标就是**一个单应变换**，
-     * 用 4 个角的真实投影解出 3×3 矩阵，之后每个顶点只做 6 次乘加 + 1 次除法，
-     * **对所有相机角度都精确**（俯仰 0°/50°/70° 都一样），也就没有抖动可言。
+     * Old implementation: take real projections on a lon/lat grid, then bilinear interpolate. Two problems:
+     *   1. grid follows the view ⇒ interpolation error changes every frame ⇒ whole-city building **jitter** during drags;
+     *   2. under pitch (perspective) ground projection is not bilinear ⇒ vertices get **sheared** (skewed buildings, overlapping faces).
+     * And the screen coordinates of "plane + perspective camera" are just **one homography** of world coordinates,
+     * so solving a 3×3 matrix from 4 corner projections makes each vertex 6 mul-adds + 1 divide,
+     * **exact at all camera angles** (same at pitch 0°/50°/70°), leaving nothing to jitter.
      *
-     * u、v 取"线性于经纬度"的归一化坐标：墨卡托纬度在 0.25° 跨度内的非线性 <0.1%，
-     * 而且这个误差**与相机无关**（不会逐帧变化），所以不引入抖动。
+     * u, v are normalized coordinates linear in lon/lat: Mercator latitude is <0.1% nonlinear over a 0.25° span,
+     * and that error is **camera-independent** (never changes per frame), so it introduces no jitter.
      */
     const west = bounds.west, east = bounds.east;
     const north = bounds.north, south = bounds.south;
     const dx = (east - west) || 1e-9;
-    const dy = (south - north) || 1e-9;      // 注意：南为正方向
+    const dy = (south - north) || 1e-9;      // note: south is the positive direction
     const q0 = vp.project(west, north);      // u=0,v=0
     const q1 = vp.project(east, north);      // u=1,v=0
     const q2 = vp.project(east, south);      // u=1,v=1
     const q3 = vp.project(west, south);      // u=0,v=1
-    // Heckbert 的单位正方形 → 四边形单应矩阵
+    // Heckbert's unit square → quad homography
     const dx1 = q1.x - q2.x, dx2 = q3.x - q2.x;
     const dy1 = q1.y - q2.y, dy2 = q3.y - q2.y;
     const sx = q0.x - q1.x + q2.x - q3.x;
@@ -1543,17 +1543,17 @@ const Map3D = (function () {
     };
   }
 
-  /** 建筑环在"渲染基准"下的坐标。
-   *  用高德底图（GCJ-02）时，把 WGS84 的建筑环整体换算到 GCJ-02 ——
-   *  换算一次后缓存在 bl._gcj 上，之后每帧零开销（1.8 万栋 × 6 顶点，
-   *  如果每帧都算，光三角函数就要十几毫秒）。 */
+  /** Building ring coordinates in the "render datum".
+   *  With the AMap basemap (GCJ-02), convert the whole WGS84 building ring to GCJ-02 —
+   *  converted once and cached on bl._gcj, after which each frame costs nothing (18k buildings × 6 vertices;
+   *  recomputing every frame would spend 10+ ms on trig alone). */
   function renderRing(bl) {
     if (!useGcj() || !state.gridMeta) return bl.ring;
     if (bl._gcj) return bl._gcj;
-    /* ★ 2026-10-28：与风场节点**用同一个 GCJ 场**（makeGcjField），
-     *   于是"建筑 / 树点 / 风场"三者之间按构造就是 0 偏差。
-     *   缺 ctrl_gcj 的老数据退回精确算法 / 查表。 */
-    const field = null;      // §11.12：建筑环的 GCJ 走 gcjShiftAt 表
+    /* ★ 2026-10-28: **use the same GCJ field** (makeGcjField) as wind nodes,
+     *   so buildings / tree points / wind field are zero-bias by construction.
+     *   Old data without ctrl_gcj falls back to the exact algorithm / lookup tables. */
+    const field = null;      // §11.12: building rings get GCJ from the gcjShiftAt table
     const ring0 = bl.ring;
     const out0 = new Array(ring0.length);
     const tmp = [0, 0];
@@ -1575,11 +1575,11 @@ const Map3D = (function () {
     return out0;
   }
 
-  /* 小体块"按色批量填充"用的色桶（见 drawBuildings 里的说明）。
-   * 缓冲复用，避免每帧分配上万个临时数组。 */
-  const BUCKETS_W = 24;      // 4 个高度档 × 6 个明暗档
-  const BUCKETS_R = 4;       // 4 个高度档
-  const BUCKET_CAP = 6000;   // 单桶矩形上限（一屏最多约 1.5 万栋，够用）
+  /* Color buckets for batch-filling small volumes by color (see drawBuildings).
+   * Buffers are reused to avoid allocating tens of thousands of temp arrays per frame. */
+  const BUCKETS_W = 24;      // 4 height tiers × 6 brightness tiers
+  const BUCKETS_R = 4;       // 4 height tiers
+  const BUCKET_CAP = 6000;   // per-bucket rect cap (at most ~15k buildings per screen, enough)
   function bucketBuf() {
     let b = state.bldBuckets;
     if (!b) {
@@ -1591,7 +1591,7 @@ const Map3D = (function () {
     return b;
   }
   function pushRect(bk, x, y, w, h) {
-    if (bk.n >= BUCKET_CAP) return;        // 极端情况丢弃，绝不越界
+    if (bk.n >= BUCKET_CAP) return;        // dropped in extreme cases, never out of bounds
     const o = bk.n * 4, a = bk.a;
     a[o] = x; a[o + 1] = y; a[o + 2] = w; a[o + 3] = h;
     bk.n++;
@@ -1624,14 +1624,14 @@ const Map3D = (function () {
     return out;
   }
 
-  /* ---------------------------------------------------- 比例尺分级（LOD）
+  /* ---------------------------------------------------- Scale tiers (LOD)
    *
-   * 像高德那样：不同缩放级别给不同的"模型精度 + 观感 + 算力预算"。
-   *   · 远了（区级）：只求体量与密度 —— 用小体块快路径、更粗的轮廓阈值、
-   *     较大的垂直放大（不然几十米的楼在区级尺度上看不出体积），不描边。
-   *   · 近了（街区/建筑级）：求轮廓真实 —— 走多边形路径、逐面明暗、
-   *     屋顶描边、垂直放大逐步回到 1.0（真实比例），这样近看不会"虚高"。
-   * 这套分级同时把算力花在看得见的地方：区级一屏一万五千栋也只画最简形状。
+   * Like AMap: different zoom levels get a different "model precision + look + compute budget".
+   *   · far (district): volume and density only — small-volume fast path, coarser outline thresholds,
+   *     larger vertical exaggeration (else tens-of-meter buildings show no volume at district scale), no strokes.
+   *   · near (block/building): realistic outlines — polygon paths, per-face shading,
+   *     roof strokes, vertical exaggeration easing back to 1.0 (true scale) so close-ups are not "falsely tall".
+   * The tiers also spend compute where it shows: 15k buildings per screen at district level draw only the simplest shapes.
    */
   function lodForZoom(z) {
     if (z < 12.8) {
@@ -1654,31 +1654,31 @@ const Map3D = (function () {
              stroke: true, shadow: true, wallBatchPx: 8 };
   }
 
-  /** 每帧最多画多少栋。中间缩放级别一屏可达 1.3 万栋，其中大量是 1–2 px 的
-   *  小体块 —— 它们只是"城市质感"，丢掉不影响形貌，却能把填充次数砍掉近一半。
-   *  超出预算时按尺寸从大到小保留（体块的屏幕尺寸直方图，O(n) 选阈值）。 */
+  /** Max buildings drawn per frame. At mid zoom a screen can hold 13k buildings, many only 1–2 px —
+   *  small volumes that only add "city texture"; dropping them keeps the shape and nearly halves fill calls.
+   *  Over budget, keep the largest first (histogram of screen sizes, O(n) threshold selection). */
   const MAX_DRAW_BUILDINGS = 9000;
-  /** 拖动/缩放期间更小的预算：密集区（街区级 1 万栋）实测 27 fps，
-   *  把预算降到 6500 可以把拖动稳到 ~40 fps；松手立刻恢复 9000 全质量。 */
+  /** Smaller budget during drag/zoom: dense areas (10k buildings at block level) measured 27 fps;
+   *  dropping the budget to 6500 stabilizes drags at ~40 fps; release restores full-quality 9000 at once. */
   const MAX_DRAW_BUILDINGS_INTERACT = 6500;
-  /** 交互中直接跳过的"世界面积"下限（m²）。这一步在**投影之前**，
-   *  所以不仅省填充，还省投影 —— 实测密集区 prep 11 → 6 ms。
-   *  100 m² ≈ 街区级 1.6 px²，肉眼就是一层噪点。 */
+  /** World-area floor (m²) skipped outright during interaction. This runs **before projection**,
+   *  so it saves projection as well as fill — measured dense-area prep 11 → 6 ms.
+   *  100 m² ≈ 1.6 px² at block level, i.e. visible noise. */
   const MIN_AREA_M2_INTERACT = 100;
   const SIZE_BUCKETS = [1, 2, 3, 4, 6, 8, 12];
 
-  /* 建筑：屏幕空间挤出的 3D 体块（远近排序 + 日照明暗）
+  /* Buildings: 3D volumes extruded in screen space (depth sorting + sun shading)
    *
-   * 三个关键点：
-   *  1. 高度换算 hPx = h · 放大系数 · sin(pitch) / (该处米每像素)
-   *     · 正俯视（pitch=0）时 sin=0 —— 从上往下看本来就不该看到"高度"。
-   *       旧写法直接用 h/mpp，等于永远按平视算，一改俯仰就全错。
-   *     · 分母取**该处**的米每像素（透视下越远越小），
-   *       所以远处的楼更矮、近处更高，画面才有纵深。
-   *  2. 画家算法：按底面屏幕 y 从远（小 y）到近（大 y）排序。
-   *     canvas 没有深度缓冲，排序是唯一可靠的遮挡办法。
-   *  3. 只画朝向镜头的那几面墙（屏幕外法线朝下），并按**世界方位**做明暗：
-   *     太阳固定在世界里（方位 200°），所以转动地图时明暗会跟着变。
+   * Three key points:
+   *  1. Height conversion hPx = h · exaggeration · sin(pitch) / (local meters per pixel)
+   *     · at top-down (pitch=0) sin=0 — looking straight down, no "height" should be visible anyway.
+   *       The old code used h/mpp directly, i.e. always assuming a level view; any pitch change broke it.
+   *     · the denominator is the **local** meters per pixel (smaller farther away under perspective),
+   *       so distant buildings are shorter and near ones taller, giving the image depth.
+   *  2. Painter's algorithm: sort by base screen y from far (small y) to near (large y).
+   *     canvas has no depth buffer, so sorting is the only reliable occlusion method.
+   *  3. Draw only walls facing the camera (screen outward normal pointing down) and shade by **world orientation**:
+   *     the sun is fixed in the world (azimuth 200°), so shading changes as the map rotates.
    */
   function drawBuildings(ctx, vp, rect) {
     const payload = state.buildings;
@@ -1687,10 +1687,10 @@ const Map3D = (function () {
 
     const b = viewBounds(vp, rect);
     if (!(b.east > b.west) || !(b.north > b.south)) return 0;
-    if (b.east - b.west > 5 || b.north - b.south > 5) return 0;   // 视野离谱，放弃
+    if (b.east - b.west > 5 || b.north - b.south > 5) return 0;   // absurd view, give up
 
-    // 建筑包围盒是 WGS84，而视野包围盒是底图基准（GCJ）→ 换算回来再裁，
-    // 否则视野边缘会错误地多裁/少裁建筑（同 drawCells 里的说明）。
+    // Building boxes are WGS84 while view bounds use the basemap datum (GCJ) → convert back before clipping,
+    // otherwise buildings are wrongly clipped/unclipped at view edges (same as in drawCells).
     const shB = useGcj()
       ? gcjShiftAt((b.west + b.east) / 2, (b.north + b.south) / 2, state.gridMeta)
       : null;
@@ -1699,25 +1699,25 @@ const Map3D = (function () {
           north: b.north - shB[1], south: b.south - shB[1] }
       : b;
 
-    // ★ 裁剪窗口上限。
-    //   俯仰角一大，屏幕顶端接近地平线，反算出来的包围盒会被拉到几十公里外。
-    //   旧代码遇到这种情况**直接放弃整层建筑**（`span > 0.6 就 return 0`），
-    //   实测俯仰 ≥58° 时"实绘建筑 = 0"，也就是一抬头城市就没了。
-    //   正确做法是把窗口收到中心附近（建筑数据本身只有 10×13 km，
-    //   28 km 的窗口足够覆盖），而不是整体放弃。
+    // ★ Clip window cap.
+    //   At high pitch the top of the screen approaches the horizon and the inverse-projected box stretches tens of km out.
+    //   The old code **dropped the whole building layer** in that case (`return 0 if span > 0.6`),
+    //   measured "drawn buildings = 0" at pitch ≥58°, i.e. looking up made the city vanish.
+    //   The right fix is to shrink the window near the center (building data spans only 10×13 km,
+    //   so a 28 km window covers it), not to give up entirely.
     const MAX_SPAN = 0.25;
     const spanLon = vw.east - vw.west, spanLat = vw.north - vw.south;
     if (spanLon > MAX_SPAN || spanLat > MAX_SPAN) {
-      // ⚠️ 必须以**视野中心**为基准收缩，不能用包围盒中心：
-      //    俯仰大时顶角接近地平线，四角反算出来的包围盒中心会整体北移，
-      //    按它收缩等于把窗口搬到几十公里外的空地上（实测建筑全被判掉）。
+      // ⚠️ Shrink about the **view center**, not the bounding box center:
+      //    at high pitch the top corners near the horizon push the four-corner box center north,
+      //    and shrinking about it moves the window tens of km onto empty ground (measured: all buildings clipped).
       const cx = vp.center[0] - (shB ? shB[0] : 0);
       const cy = vp.center[1] - (shB ? shB[1] : 0);
       const hl = Math.min(spanLon, MAX_SPAN) / 2, ht = Math.min(spanLat, MAX_SPAN) / 2;
       vw = { west: cx - hl, east: cx + hl, south: cy - ht, north: cy + ht };
     }
 
-    // 包围盒索引只建一次
+    // Build the bounding-box index once
     if (!state.bldIndex) {
       state.bldIndex = payload.buildings.map((bl) => {
         let minLon = 1e9, maxLon = -1e9, minLat = 1e9, maxLat = -1e9;
@@ -1735,10 +1735,10 @@ const Map3D = (function () {
     }
 
     const sinPitch = Math.sin(clampPitch(state.pitch) * Math.PI / 180);
-    // 正俯视（俯仰≈0）时看不到体块高度 —— 但**不能整层不画**：
-    // 这里只切换绘制方式，改为**只画面要素**（footprint 多边形 + 描边），
-    // 不挤出高度、不画墙、不画落影。旧实现在这里直接 return 0，
-    // 结果就是"垂直向下看时建筑全没了"。
+    // Top-down (pitch≈0) shows no volume height — but **the layer must not be skipped**:
+    // only the draw mode switches here, to **area features only** (footprint polygon + stroke),
+    // with no extrusion, no walls, no shadows. The old implementation returned 0 here,
+    // so "looking straight down made all buildings disappear".
     const flat = sinPitch < 0.12;
 
     const lod = state.lod || lodForZoom(vp.zoom);
@@ -1751,9 +1751,9 @@ const Map3D = (function () {
     let m = 0;
     const padLon = 0.004, padLat = 0.004;
 
-    // 稀疏投影框架：建筑顶点不再逐个调用高德投影（见函数注释）。
-    // 框架覆盖**裁剪窗口**（而不是可能被高俯仰拉到几十公里外的原始视野），
-    // 并按跨度自适应加密：双线性插值的误差与格距成正比。
+    // Sparse projection frame: building vertices no longer call AMap projection one by one (see the function comment).
+    // The frame covers the **clip window** (not the raw view that high pitch may stretch tens of km out),
+    // and is densified adaptively by span: bilinear interpolation error is proportional to grid spacing.
     const fw = shB
       ? { west: vw.west + shB[0], east: vw.east + shB[0],
           north: vw.north + shB[1], south: vw.south + shB[1] }
@@ -1766,11 +1766,11 @@ const Map3D = (function () {
     }, ng);
     const pt = { x: 0, y: 0 };
 
-    /* 高度位移场：把"抬高 h 米"的屏幕位移真实采样出来（见 buildHeightShiftFrame）。
+    /* Height shift field: really sample the screen shift of "raise by h meters" (see buildHeightShiftFrame).
      *
-     * 缓存键含 pitch/bearing/zoom/center —— 相机一变就必须重建，否则位移场会
-     * 停留在旧视角上（表现成拖动后建筑集体歪掉）。静止时命中缓存，零开销；
-     * 只有视角真正变化的那一帧多付一次 16×16~48×48 的投影采样。
+     * The cache key includes pitch/bearing/zoom/center — it must be rebuilt whenever the camera changes, otherwise the shift field
+     * stays on the old view (showing as all buildings skewing after a pan). It hits the cache when idle, zero cost;
+     * only the frame where the view really changes pays for one 16×16~48×48 projection sampling pass.
      */
     const cKey = state.pitch + '|' + state.bearing + '|' + vp.zoom + '|'
                + (vp.center ? vp.center[0].toFixed(6) + ',' + vp.center[1].toFixed(6) : '');
@@ -1788,14 +1788,14 @@ const Map3D = (function () {
     const sh = { dx: 0, dy: 0 };
     const hRefInv = 1 / HEIGHT_SHIFT_REF_M;
 
-    /* 【2026-12-02】纯平移时复用"已投影几何"。
+    /* 【2026-12-02】Reuse "already projected geometry" for pure panning.
      *
-     * 实测（1366×768 拖拽）：bldPrepMs 7–8 ms、bldDrawMs 只有 1–2 ms —— 建筑层的
-     * 成本几乎全在"投影 + 裁剪 + 排序"，不在填充。而投影本身是仿射的：相机只平移时，
-     * 每栋楼的屏幕坐标整体加同一个 (dx, dy)，排序结果也不变。
-     * 所以缓存上一帧的 pool（已投影的顶点数组），纯平移时只做加法、复用排序，
-     * 整段 prep 跳过；平移超过 120 px 或缩放/俯仰/方位变化才重新 prep。
-     * 代价：平移途中"新露出的边缘"（≤120 px）上的楼要等下一次全量 prep 才出现。
+     * Measured (1366×768 drag): bldPrepMs 7–8 ms, bldDrawMs only 1–2 ms — the building layer cost
+     * is almost all in "projection + clipping + sorting", not filling. And the projection is affine: when the camera only pans,
+     * every building screen coordinate gains the same (dx, dy) and the sort order is unchanged.
+     * So the previous frame pool (already projected vertex arrays) is cached; pure panning only adds and reuses the sort,
+     * skipping the whole prep; re-prep only when panning more than 120 px or on zoom/pitch/bearing changes.
+     * Cost: buildings on "newly exposed edges" (≤120 px) during a pan appear only at the next full prep.
      */
     const camKey = vp.zoom + '|' + state.pitch + '|' + state.bearing + '|'
                  + rect.width + '|' + rect.height + '|' + state.renderDpr
@@ -1805,13 +1805,13 @@ const Map3D = (function () {
     {
       const c = state.bldGeom;
       if (window.__bldGeomReuse !== false && state.interacting
-          /* ★ 有高德底图时禁用几何复用（2026-12-03 真机反馈）。
-           * 带底图时拖动中的投影由高德自己的容器变换驱动：AMap 的
-           * lngLatToContainer 在拖动过程中返回的是"目标中心"，而底图图像本身
-           * 已经被平移了 —— 两者差一个位移。复用路径靠"上一帧几何 + ref 位移"
-           * 推算，于是建筑整体滞后于底图，松手后才全量重投影归位。
-           * 这个优化只在无底图模式下验证过（8083 实测 50.9→57.2 fps），
-           * 底图模式下宁可不用，也不能不跟手。 */
+          /* ★ Disable geometry reuse when an AMap basemap is present (on-device feedback 2026-12-03).
+           * With a basemap, projection during a drag is driven by AMap's own container transform: AMap
+           * lngLatToContainer returns the "target center" while dragging, but the basemap image itself
+           * has already been panned — the two differ by one shift. The reuse path derives from
+           * "previous frame geometry + ref shift", so buildings lag behind the basemap and only snap back after release.
+           * This optimization was only verified without a basemap (measured 8083: 50.9→57.2 fps);
+           * with a basemap, better not to use it than to lose responsiveness. */
           && !state.hasBasemap
           && c && c.key === camKey && c.ref) {
         const dx = refNow.x - c.ref.x, dy = refNow.y - c.ref.y;
@@ -1842,12 +1842,12 @@ const Map3D = (function () {
         continue;
       }
       const bl = payload.buildings[k];
-      const ring = renderRing(bl);          // 底图模式下已换算到 GCJ-02
+      const ring = renderRing(bl);          // already converted to GCJ-02 in basemap mode
       const n = ring ? ring.length : 0;
       if (n < 3) continue;
 
-      /* 【2026-10-28】交互中先按**世界面积**筛一遍（在投影之前 ⇒ 省 prep）。
-       * 面积缓存在 `bl._a2`，只在第一次算（每栋一次），之后零开销。 */
+      /* 【2026-10-28】During interaction filter once by **world area** first (before projection ⇒ saves prep).
+       * Area is cached in `bl._a2`, computed only once (per building), then free. */
       if (state.interacting) {
         let a2 = bl._a2;
         if (a2 === undefined) {
@@ -1874,7 +1874,7 @@ const Map3D = (function () {
         rec.lum = new Float64Array(n);
       }
 
-      // 顶点投影 + 世界绕向
+      // vertex projection + world winding order
       let cx = 0, cy = 0, minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
       let sumLat = 0, areaW = 0;
       for (let i = 0; i < n; i++) {
@@ -1890,14 +1890,14 @@ const Map3D = (function () {
       cx /= n; cy /= n;
       if (maxX < -24 || minX > rect.width + 24
           || maxY < -24 || minY > rect.height + 24) continue;
-      // 交互中（拖动/缩放）自动降级：太小的体块先不画。
-      // 松手 260 ms 后会按全质量重画一次，肉眼看不出差别。
+      // Auto-degrade during interaction (drag/zoom): skip volumes that are too small for now.
+      // It redraws at full quality 260 ms after release; the difference is invisible.
       const minPx = state.interacting ? Math.max(2.4, lod.minPx * 1.25) : lod.minPx;
       if ((maxX - minX) < minPx && (maxY - minY) < minPx) continue;
 
-      // 该处的"高度位移场"值（每 HEIGHT_SHIFT_REF_M 米对应的屏幕位移，像素）。
-      // 取环上的**第一个顶点**即可：位移场在单栋楼的尺度上是常数级变化，
-      // 逐顶点再插值一次纯属浪费（一栋 5~6 个点，1 万栋就是 6 万次）。
+      // The local "height shift field" value (screen shift per HEIGHT_SHIFT_REF_M meters, pixels).
+      // Using the **first vertex** of the ring is enough: the shift field varies on a near-constant scale for one building,
+      // so interpolating per vertex is pure waste (~5-6 points per building, 10k buildings = 60k times).
       {
         const lo0 = ring[0][0], la0 = ring[0][1];
         shiftAt(lo0, la0, sh);
@@ -1907,9 +1907,9 @@ const Map3D = (function () {
 
       const latC = sumLat / n;
 
-      // 日照亮度只跟"环的朝向"有关，而环是静态的 → 算一次缓存起来
-      // （顺带把绕向判定也一起缓存，稳态下不再遍历顶点）。
-      // 1.8 万栋 × 每栋 5~6 条边 × 每边若干三角函数，每帧重算是纯浪费。
+      // Sun brightness depends only on the ring orientation, and the ring is static → compute once and cache
+      // (cache the winding test as well, so the steady state no longer walks vertices).
+      // 18k buildings × 5~6 edges each × several trig calls per edge, recomputing per frame is pure waste.
       let lumArr = bl._lum;
       if (!lumArr || lumArr.length !== n) {
         const cosLat = Math.max(0.2, Math.cos(latC * Math.PI / 180));
@@ -1927,7 +1927,7 @@ const Map3D = (function () {
           let ey = ring[j][1] - ring[i][1];
           const len = Math.hypot(ex, ey) || 1e-9;
           ex /= len; ey /= len;
-          let nx = ey, ny = -ex;               // CCW 外法线
+          let nx = ey, ny = -ex;               // CCW outward normal
           if (!worldCCW) { nx = -nx; ny = -ny; }
           const lit = Math.max(0, nx * sunX + ny * sunY);
           lumArr[i] = 0.46 + 0.54 * lit;
@@ -1935,7 +1935,7 @@ const Map3D = (function () {
       }
       rec.lum.set(lumArr);
 
-      // 该处的米每像素 → 高度像素
+      // local meters per pixel → height in pixels
       const pxm = pxPerMeterAt(latC, rows, vp);
       const hPx = Math.min(280, bl.h * exag * sinPitch * pxm);
       if (hPx < 0.5 && (maxX - minX) < 3) continue;
@@ -1949,9 +1949,9 @@ const Map3D = (function () {
     const tPrep = performance.now();
     state.bldPrepMs = Math.round(tPrep - tBld0);
 
-    // ---- 数量预算 + 画家排序 -----------------------------------------
-    // 先把候选按屏幕尺寸做一次直方图，超出预算时保留较大的那些（见常量说明），
-    // 然后只对保留下来的做"远→近"排序。
+    // ---- Count budget + painter sort -----------------------------------------
+    // First histogram the candidates by screen size and keep the larger ones when over budget (see the constant notes),
+    // then sort only the survivors far→near.
     let idx = state.bldSort;
     if (!idx || idx.length < m) idx = state.bldSort = new Int32Array(Math.max(m * 2, 24000));
     let k = 0;
@@ -1986,15 +1986,15 @@ const Map3D = (function () {
     const order = idx.subarray(0, k);
     order.sort((a, b2) => pool[a].cy - pool[b2].cy);
 
-    // 存下本帧几何，供下一帧纯平移复用（见上文说明）
+    // Store this frame geometry so the next pure pan can reuse it (see above)
     state.bldGeom = { key: camKey, ref: refNow, pool, m, k };
 
-    // ---- 小体块：分带 + 按色批量填充 ----------------------------------
-    //  为什么：中间缩放级别一屏有一万二到一万五千栋，按栋 fillRect 就是
-    //  两三万次填充调用，实测 21–29 ms/帧（DPR 1.75），是达标的最后一道坎。
-    //  做法：按屏幕 y 切成 8 条带（画家顺序天然就是自上而下），带内把
-    //  矩形按"高度档 × 明暗档"塞进色桶，每桶只发一次 fill —— 填充次数从
-    //  几万降到几百。带与带之间顺序仍然严格正确，带内同色块无所谓顺序。
+    // ---- Small volumes: bands + batch fill by color ----------------------------------
+    //  Why: at mid zoom a screen holds 12k to 15k buildings; fillRect per building means
+    //  twenty to thirty thousand fill calls, measured 21–29 ms/frame (DPR 1.75), the last hurdle to hit the target.
+    //  Approach: cut into 8 bands by screen y (painter order is naturally top-down), within a band
+    //  push rects into color buckets by "height tier × brightness tier" and issue one fill per bucket — fill calls drop from
+    //  tens of thousands to hundreds. Order between bands stays strictly correct; within a band, same-color order does not matter.
     const BANDS = 8;
     const bandH = Math.max(24, rect.height / BANDS);
     const buckets = bucketBuf();
@@ -2031,15 +2031,15 @@ const Map3D = (function () {
       const t = Math.min(1, rec.h / 140);
       const baseR = 150 + 46 * t, baseG = 160 + 44 * t, baseB = 176 + 42 * t;
 
-      /* ★ 位移必须按"真实楼高 × 放大系数"算，**不能**从 hPx 反推。
+      /* ★ The shift must be computed from "real building height × exaggeration", **not** derived back from hPx.
        *
-       * 踩过的坑（2026-09-28，用户截图反馈"建筑成了巨大平面"）：
-       * 我原来写 `hEff = hPx / (exag·sinPitch)`，想保证位移与墙体同高。
-       * 但 hPx 有 **280 px 上限**、且远处的 pxm 很小，反推出来的 hEff 会爆掉
-       * （实测最差 hEff=150 而 exag=1.35 ⇒ 等效 200 m），
-       * 再乘 zoom 16/俯仰 69° 下可达 60 px 的位移场 ⇒ 一栋几像素的小楼被推开
-       * 上百像素，画成横贯全屏的浅灰长条。
-       * 正确做法：rec.h 是真实楼高（有界），乘上同一个 exag 就与墙体一致。
+       * Pitfall hit before (2026-09-28, user screenshot feedback "buildings became a giant plane"):
+       * I originally wrote `hEff = hPx / (exag·sinPitch)` to keep the shift the same height as the walls.
+       * But hPx has a **280 px cap**, and pxm is tiny far away, so the derived hEff explodes
+       * (measured worst hEff=150 with exag=1.35 ⇒ equivalent 200 m),
+       * which times a shift field of up to 60 px at zoom 16/69° pitch ⇒ a few-pixel building pushed
+       * hundreds of pixels, drawn as a pale gray bar across the whole screen.
+       * Correct approach: rec.h is the real building height (bounded); multiplying by the same exag matches the walls.
        */
       const hForShift = rec.h * exag;
       const shx = rec.sdx * hForShift / HEIGHT_SHIFT_REF_M;
@@ -2050,16 +2050,16 @@ const Map3D = (function () {
       const band = Math.min(BANDS - 1, (rec.cy / bandH) | 0);
       if (band !== curBand) { flushBands(); curBand = band; }
 
-      // 0) 小体块快路径：包围盒画"墙带 + 屋顶"两个矩形就够。
-      //    实测瓶颈不在计算而在 canvas 调用次数：逐面多边形一栋要 20+ 次
-      //    （beginPath/moveTo/lineTo/closePath/fill）。10 px 以下用包围盒
-      //    10 px 以下用包围盒代替真实轮廓（实测收到 8 px 反而更慢：
-      //    8–10 px 那批改走多边形路径，单栋多次 canvas 调用，得不偿失）。
+      // 0) Small-volume fast path: two rects "wall band + roof" from the bounding box are enough.
+      //    The measured bottleneck is not computation but canvas call count: per-face polygons cost 20+ calls per building
+      //    (beginPath/moveTo/lineTo/closePath/fill). Below 10 px use the bounding box
+      //    instead of the real outline (measured: tightening to 8 px was actually slower —
+      //    the 8–10 px batch went back to polygon paths with many canvas calls per building, not worth it).
       const boxW = rec.maxX - rec.minX, boxH = rec.maxY - rec.minY;
 
-      // 0a) 正俯视（俯仰≈0）：只画**面要素**，不挤出高度。
-      //     小 footprint 走批量矩形；大一点的用多边形 + 描边，
-      //     保证看得出"是一个面"，而不是一团糊。
+      // 0a) Top-down (pitch≈0): draw **area features only**, with no height extrusion.
+      //     Small footprints use batched rects; larger ones use polygons + strokes,
+      //     so each clearly reads as a face rather than a blur.
       if (flat) {
         const ht = Math.min(3, (rec.h / 140 * 4) | 0);
         if (boxW < 8 && boxH < 8) {
@@ -2085,13 +2085,13 @@ const Map3D = (function () {
         const ht = Math.min(3, (rec.h / 140 * 4) | 0);
         const lumS = rec.lum[0] || 0.72;
         const lt = Math.max(0, Math.min(5, ((lumS - 0.46) / 0.54 * 6) | 0));
-        // 这套是"几像素的小体块"，透视外扩看不出来，仍按包围盒画（省 canvas 调用）
+        // These are "few-pixel small volumes"; perspective offset is invisible, so draw from the bounding box (saves canvas calls)
         pushRect(buckets[ht * 6 + lt], rec.minX, rec.maxY - hPx, boxW, hPx + 0.7);
         pushRect(buckets[BUCKETS_W + ht], rec.minX, rec.minY - hPx, boxW, boxH + 0.7);
         continue;
       }
 
-      // 先挑出朝向镜头的墙面（屏幕外法线朝下 ≈ 朝向观察者）
+      // First pick the walls facing the camera (screen outward normal pointing down ≈ toward the viewer)
       let ne = 0, lumSum = 0;
       const edges = rec.edges || (rec.edges = new Int32Array(n));
       for (let i = 0; i < n - 1; i++) {
@@ -2106,7 +2106,7 @@ const Map3D = (function () {
       }
       if (!ne) continue;
 
-      // 1) 落地阴影：只有体块够大、且当前分级允许时才画
+      // 1) Ground shadow: only when the volume is large enough and the current tier allows it
       if (lod.shadow && hPx > 8) {
         ctx.beginPath();
         ctx.moveTo(sx[0], sy[0]);
@@ -2116,11 +2116,11 @@ const Map3D = (function () {
         ctx.fill();
       }
 
-      // 2) 墙面。
-      //    性能实测：一栋逐面填充要 20+ 次 canvas 调用（beginPath/moveTo/…/fill），
-      //    上万栋就是几十万次调用 —— 这是中间缩放级别的主要开销。
-      //    体块小于 lod.wallBatchPx 时逐面明暗根本看不出来，于是把所有墙面
-      //    合成**一条路径、一次填充**（用平均亮度），填充次数约减半。
+      // 2) Walls.
+      //    Measured performance: filling face by face costs 20+ canvas calls per building (beginPath/moveTo/…/fill),
+      //    tens of thousands of buildings means hundreds of thousands of calls — the main cost at mid zoom.
+      //    Below lod.wallBatchPx the per-face shading is invisible anyway, so merge all walls
+      //    into **one path, one fill** (using average brightness), roughly halving fill calls.
       if (hPx < lod.wallBatchPx) {
         const lum = lumSum / ne;
         ctx.beginPath();
@@ -2153,7 +2153,7 @@ const Map3D = (function () {
         }
       }
 
-      // 3) 顶面（同样按透视位移）
+      // 3) Top faces (same perspective shift)
       ctx.beginPath();
       ctx.moveTo(topX(0), topY(0));
       for (let i = 1; i < n; i++) ctx.lineTo(topX(i), topY(i));
@@ -2173,7 +2173,7 @@ const Map3D = (function () {
     return k;
   }
 
-  /* ======================================================== 高德底图（可选） */
+  /* ======================================================== AMap basemap (optional) */
   function loadScript(urls, timeoutMs) {
     return new Promise((resolve, reject) => {
       if (!urls.length) return reject(new Error('没有可用地址'));
@@ -2197,10 +2197,10 @@ const Map3D = (function () {
   async function tryLoadAmap(container, key, mapStyle, useSatellite) {
     if (!key) throw new Error('未配置高德 Key');
     if (!window.AMap) {
-      // 只走官方 CDN。
-      // 曾经把本地 /static/vendor/amap.js 排在第一位，但该文件并不存在：
-      // 每次加载都会在控制台留一条 404（底图靠回退仍能出来），
-      // 属于"看着像坏了"的噪音，直接去掉。
+      // Official CDN only.
+      // The local /static/vendor/amap.js used to be first in the list, but that file does not exist:
+      // every load left a 404 in the console (the basemap still appeared via fallback),
+      // pure "looks broken" noise, so it was removed.
       await loadScript([
         `https://webapi.amap.com/maps?v=2.0&key=${encodeURIComponent(key)}`,
       ], 15000);
@@ -2212,15 +2212,15 @@ const Map3D = (function () {
     div.style.cssText = 'position:absolute;inset:0;z-index:0;';
     container.insertBefore(div, container.firstChild);
 
-    // ★ 高德只负责"底图 + 倾斜后的地面透视"，建筑体块由我们自己画。
-    //   原因：高德的 3D 建筑要到 zoom ≥ 17 才出现，而本产品的主视角是
-    //   区级（zoom 12–15）——那个尺度下高德根本不渲染体块。
-    //   与其等它，不如自绘：才能和风场共用同一套投影，严格对齐。
+    // ★ AMap only handles "basemap + tilted ground perspective"; building volumes are drawn by us.
+    //   Reason: AMap 3D buildings only appear at zoom ≥ 17, while this product's main view is
+    //   district level (zoom 12–15) — at that scale AMap does not render volumes at all.
+    //   Rather than wait for it, draw them ourselves: that also shares one projection with the wind field, for strict alignment.
     //
-    // ★★ 2026-10-28 修：**影像图不是 mapStyle，而是卫星瓦片图层**。
-    //   原来给"高德影像"传 `amap://styles/satellite`，高德并不认这个样式名，
-    //   于是和"高德地图"渲染得一模一样（用户实测发现）。
-    //   正确做法：`layers: [new AMap.TileLayer.Satellite()]`（需要路网再叠 RoadNet）。
+    // ★★ 2026-10-28 fix: **imagery is not a mapStyle but a satellite tile layer**.
+    //   Previously "AMap imagery" was given `amap://styles/satellite`, which AMap does not recognize,
+    //   so it rendered exactly like "AMap map" (found by user testing).
+    //   Correct approach: `layers: [new AMap.TileLayer.Satellite()]` (add RoadNet on top for the road network).
     const mapOpts = {
       zoom: 12.5,
       center: [113.22, 23.10],
@@ -2236,7 +2236,7 @@ const Map3D = (function () {
         const RoadNet = window.AMap.TileLayer.RoadNet;
         if (RoadNet) layers.push(new RoadNet({ zooms: [3, 20] }));
         mapOpts.layers = layers;
-        delete mapOpts.mapStyle;      // 影像模式下 mapStyle 无意义，去掉避免干扰
+        delete mapOpts.mapStyle;      // mapStyle is meaningless in imagery mode, remove it to avoid interference
         console.info('[map3d] 底图 = 高德卫星影像（TileLayer.Satellite）');
       } catch (e) {
         console.warn('[map3d] 卫星图层创建失败，退回普通底图', e);
@@ -2249,26 +2249,26 @@ const Map3D = (function () {
       setTimeout(resolve, 3000);
     });
 
-    // ★ 关掉高德自带的建筑图层。
-    //   建筑体块由我们自己画（见上方说明），高德再渲染一套是纯重复开销：
-    //   高倍放大到密集区时，它是最主要的掉帧来源之一（低配/集显机器尤其明显）。
-    //   setFeatures 是 AMap JS API 2.0 的接口；老版本没有就忽略。
+    // ★ Disable AMap's own building layer.
+    //   Building volumes are drawn by us (see above); a second set rendered by AMap is pure duplicate cost:
+    //   at high zoom over dense areas it is one of the main sources of frame drops (especially on low-end/integrated-GPU machines).
+    //   setFeatures is an AMap JS API 2.0 interface; ignore it on older versions.
     try {
       if (typeof map.setFeatures === 'function') {
         map.setFeatures(['bg', 'road', 'point']);
         console.info('[map3d] 已关闭高德自带建筑图层（建筑由本地渲染器绘制）');
       }
-    } catch (e) { /* 忽略：接口不存在或版本差异 */ }
+    } catch (e) { /* ignore: interface missing or version difference */ }
 
     return map;
   }
 
-  /** 探测浏览器是否在用**软件渲染**（即没开硬件加速）。
+  /** Detect whether the browser is using **software rendering** (i.e. hardware acceleration is off).
    *
-   *  为什么值得专门提示：实测拖动时主线程的大头是**高德自己的 3D 矢量渲染**
-   *  （约占 65%，我们自己的绘制只占 8–12%）。如果浏览器回退到
-   *  SwiftShader / llvmpipe 这类软件渲染，这一项会慢好几倍 ——
-   *  用户只会觉得"这个网站卡"，却不知道原因在浏览器设置里。 */
+   *  Why this deserves a dedicated hint: measured during drags, the main thread is dominated by **AMap's own 3D vector rendering**
+   *  (~65%, while our own drawing is only 8–12%). If the browser falls back to software rendering such as
+   *  SwiftShader / llvmpipe, this item becomes several times slower —
+   *  users just feel "this site is laggy" without knowing the cause is in browser settings. */
   function detectSoftwareGL() {
     try {
       const c = document.createElement('canvas');
@@ -2280,26 +2280,26 @@ const Map3D = (function () {
     } catch (e) { return false; }
   }
 
-  /* ---------------------------------------------------- 拖动节流
+  /* ---------------------------------------------------- Drag throttling
    *
-   * 【为什么必须自己做】实测：拖动时主线程 65% 被**高德自身**占用
-   * （我们自己的绘制只占 8–12%），而且它是在**每次 mousemove 事件里同步重绘**
-   * 整幅矢量底图 —— 单次约 40 ms。真实鼠标拖动每秒会产生 60–125 次事件，
-   * 40 ms × 100 次/秒 = 4 秒的活要在 1 秒内干完，主线程必然被彻底占满，
-   * 表现就是"拖不动、掉帧特别严重"（用合成事件按 20 Hz 拖动是复现不出来的）。
+   * 【Why we must do it ourselves】Measured: during a drag 65% of the main thread is taken by **AMap itself**
+   * (our own drawing is only 8–12%), and it redraws the whole vector basemap **synchronously on every mousemove event**
+   * — about 40 ms each. A real mouse produces 60–125 events per second,
+   * 40 ms × 100/s = 4 seconds of work to finish within 1 second, so the main thread is inevitably saturated,
+   * showing as "cannot drag, terrible frame drops" (not reproducible by dragging with synthetic events at 20 Hz).
    *
-   * 做法：关掉高德自带的拖动，由我们接管，把位移**累积起来按固定频率提交**
-   * （约 22 次/秒）。高德的重绘次数因此与鼠标事件率解耦：再快的鼠标也只是
-   * 让 pending 累加，不会放大高德的开销。位移始终用 containerToLngLat 换算，
-   * 带俯仰/旋转也准确。
+   * Approach: disable AMap's built-in drag and take over ourselves, **accumulating the delta and committing at a fixed rate**
+   * (~22 times/s). AMap's redraw count is thus decoupled from the mouse event rate: a faster mouse only
+   * accumulates pending, without amplifying AMap's cost. Deltas always go through containerToLngLat,
+   * which is accurate with pitch/rotation too.
    */
   function installDragThrottle(container, map) {
     if (!map || !map.containerToLngLat || !map.setCenter) return;
     try { map.setStatus({ dragEnable: false }); } catch (e) { return; }
 
-    const RATE_MIN_MS = 16;             // 最快约 60 Hz（2026-10-28：原 45 ms/22 Hz 是拖动发涩的来源）
-    const RATE_MAX_MS = 260;            // 最慢约 4 Hz（机器实在带不动时）
-    const BUDGET = 0.4;                 // 允许高德占用主线程的比例上限
+    const RATE_MIN_MS = 16;             // fastest about 60 Hz (2026-10-28: the old 45 ms/22 Hz was the source of sticky dragging)
+    const RATE_MAX_MS = 260;            // slowest about 4 Hz (when the machine really cannot keep up)
+    const BUDGET = 0.4;                 // max share of the main thread AMap may occupy
     let rateMs = RATE_MIN_MS;
     let dragging = false, lastX = 0, lastY = 0;
     let pendingX = 0, pendingY = 0, timer = 0;
@@ -2315,11 +2315,11 @@ const Map3D = (function () {
       try {
         const target = map.containerToLngLat(
           new window.AMap.Pixel(cx - dx, cy - dy));
-        map.setCenter(target, true);     // true = 立即到位，不要动画
-      } catch (e) { /* 版本差异：忽略，保持可用 */ }
-      // 自适应：把这次的实际耗时当作"高德一次重绘的成本"，
-      // 按预算反推下一次的间隔 —— 机器快就勤提交，机器慢就自动放慢，
-      // 保证拖动时主线程始终留有余量给渲染与合成。
+        map.setCenter(target, true);     // true = jump immediately, no animation
+      } catch (e) { /* version differences: ignore, stay functional */ }
+      // Adaptive: treat this actual elapsed time as "the cost of one AMap redraw" and
+      // derive the next interval from the budget — commit more often on fast machines, slow down automatically on slow ones,
+      // keeping headroom on the main thread for rendering and compositing during drags.
       const cost = performance.now() - t0;
       if (cost > 1) {
         rateMs = Math.max(RATE_MIN_MS,
@@ -2347,7 +2347,7 @@ const Map3D = (function () {
       lastX = e.clientX; lastY = e.clientY;
       if (!timer) timer = setTimeout(flush, rateMs);
     });
-    // 触摸同理（单指拖动）
+    // same for touch (single-finger drag)
     container.addEventListener('touchstart', (e) => {
       if (!e.touches.length) return;
       dragging = true;
@@ -2370,26 +2370,26 @@ const Map3D = (function () {
                  + '–' + RATE_MAX_MS + ' ms），与鼠标事件率解耦');
   }
 
-  /* ======================================================== 视角控制器
+  /* ======================================================== View controller
    *
-   * 右下角的 3D 球形控件：**画出来的一个球**（球体 + 经纬网 + 北向标记）。
-   *   · 左右拖动 Δx → 绕当前视野中心转动 Δx · k 度方位
-   *   · 上下拖动 Δy → 改变 Δy · k 度俯仰（向上拖 = 抬高视线看远处）
-   *   · 双击 / 「复位」→ 回到俯仰 50°、方位 0°
+   * 3D globe control in the bottom-right corner: **a sphere drawn by us** (sphere + graticule + north marker).
+   *   · drag left/right Δx → rotate Δx · k degrees of bearing around the current view center
+   *   · drag up/down Δy → change Δy · k degrees of pitch (drag up = raise the view toward the distance)
+   *   · double click / "reset" → back to pitch 50°, bearing 0°
    *
-   * 【球的朝向怎么算】把地球当单位球（x=东、y=北、z=天顶）。视角为
-   * 俯仰 p、方位 b 时，"世界天顶"应当投影到屏幕
-   * u = (sin p·sin b, −sin p·cos b, cos p)（屏幕 y 向下）。
-   * 求一个把 (0,0,1) 转到 u 的旋转，把经纬网整体旋转后正交投影即可：
-   * 俯仰 0 时正好从北极下看（北极点在球心），方位转动时经纬网跟着转，
-   * 与拨动它的方向一致。方位符号与高德"顺时针旋转"的约定一致。
+   * 【How the sphere orientation is computed】Treat the earth as a unit sphere (x=east, y=north, z=zenith). With view
+   * pitch p and bearing b, the "world zenith" should project to screen
+   * u = (sin p·sin b, −sin p·cos b, cos p) (screen y pointing down).
+   * Find a rotation taking (0,0,1) to u, rotate the whole graticule and orthographically project it:
+   * at pitch 0 it looks straight down from the north pole (the pole is at the center), and bearing changes rotate the graticule
+   * in the same direction as the gesture. The bearing sign follows AMap's "clockwise rotation" convention.
    *
-   * 【为什么必须是"相对增量"而不是"绝对位置"】
-   * 旧实现把"旋钮"位置**绝对映射**成角度：俯仰 = 旋钮离中心的距离、
-   * 方位 = 旋钮相对中心的方向。后果是鼠标一按下就"跳"到光标处 ——
-   * 离中心稍远俯仰就冲到 70°，方位还会绕圈，手感极其灵敏、完全不可控。
-   * 现在按下时只记起点，之后**只按位移增量累加**：滑多少转多少，
-   * 拖动方向与转动方向严格对应，和用手拨球一致。
+   * 【Why it must be a "relative delta" rather than an "absolute position"】
+   * The old implementation **mapped the knob position absolutely** to angles: pitch = distance of the knob from the center,
+   * bearing = direction of the knob from the center. As a result the view "jumped" to the cursor on mouse down —
+   * slightly away from the center and pitch shot to 70°, bearing spun in circles: extremely sensitive and uncontrollable.
+   * Now only the start point is recorded on press and afterwards **only deltas are accumulated**: the amount dragged is the amount turned,
+   * drag direction and rotation direction correspond strictly, like turning a ball with your hand.
    */
   function createOrientationWidget(container, map) {
     const old = document.getElementById('view-orbit');
@@ -2409,8 +2409,8 @@ const Map3D = (function () {
     const readout = box.querySelector('#vo-readout');
     const bctx = ball.getContext('2d');
 
-    // 灵敏度（度/像素）：球直径 108 px，横着划一整屏宽度约 400° 方位、
-    // 竖着划约 200° 俯仰（俯仰会被夹到 0–PITCH_MAX_DEG）。想更灵敏就调大这两个值。
+    // Sensitivity (degrees/pixel): ball diameter 108 px; a full horizontal screen swipe is about 400° of bearing,
+    // vertically about 200° of pitch (pitch is clamped to 0–PITCH_MAX_DEG). Increase these two values for higher sensitivity.
     const PITCH_MIN = 0, PITCH_MAX = PITCH_MAX_DEG, PITCH_HOME = 50;
     const DEG_PER_PX_PITCH = 0.5;
     const DEG_PER_PX_BEARING = 1.0;
@@ -2427,16 +2427,16 @@ const Map3D = (function () {
       bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
-    /** 构造"把世界天顶转到当前视角方向"的旋转（Rodrigues），
-     *  返回一个把世界坐标 (x东, y北, z天顶) 映射到屏幕坐标 (x右, y下, z朝观察者) 的函数。 */
+    /** Build the rotation that "takes the world zenith to the current view direction" (Rodrigues),
+     *  returning a function that maps world coords (x east, y north, z zenith) to screen coords (x right, y down, z toward viewer). */
     function makeRotation(pitchDeg, bearingDeg) {
       const p = pitchDeg * Math.PI / 180, b = bearingDeg * Math.PI / 180;
       const sp = Math.sin(p), cp = Math.cos(p);
-      // 世界天顶应当投影到 u（屏幕坐标，y 向下 → u.y 为负表示在中心上方）
+      // the world zenith should project to u (screen coords, y down → negative u.y means above the center)
       const ux = sp * Math.sin(b), uy = -sp * Math.cos(b);
       let ax = -uy, ay = ux, az = 0;                 // (0,0,1) × u
       const al = Math.hypot(ax, ay, az);
-      if (al < 1e-6) return (x, y, z) => [x, y, z];  // 俯仰 0：无旋转
+      if (al < 1e-6) return (x, y, z) => [x, y, z];  // pitch 0: no rotation
       ax /= al; ay /= al; az /= al;
       const c = Math.cos(p), s = Math.sin(p), t = 1 - c;
       return (x, y, z) => [
@@ -2451,7 +2451,7 @@ const Map3D = (function () {
       const R = SIZE / 2 - 6, cx = SIZE / 2, cy = SIZE / 2;
       bctx.clearRect(0, 0, SIZE, SIZE);
 
-      // 球体本体：径向渐变模拟受光，边缘稍亮做出球感
+      // Sphere body: radial gradient fakes lighting, edges slightly brighter for a 3D feel
       const g = bctx.createRadialGradient(cx - R * 0.35, cy - R * 0.42, R * 0.12,
                                           cx, cy, R * 1.05);
       g.addColorStop(0, '#41607f');
@@ -2470,7 +2470,7 @@ const Map3D = (function () {
       const seg = (x1, y1, z1, x2, y2, z2, emphasize) => {
         const a = rot(x1, y1, z1), b2 = rot(x2, y2, z2);
         const d = (a[2] + b2[2]) / 2;
-        if (d < -0.12) return;                     // 背面不画（球体自己会挡住）
+        if (d < -0.12) return;                     // skip the back side (the sphere hides it)
         const alpha = emphasize ? 0.7 : 0.18 + 0.42 * Math.max(0, d);
         bctx.beginPath();
         bctx.moveTo(cx + a[0] * R, cy + a[1] * R);
@@ -2479,7 +2479,7 @@ const Map3D = (function () {
         bctx.lineWidth = emphasize ? 1.2 : 0.9;
         bctx.stroke();
       };
-      // 纬线（赤道加亮）
+      // Parallels (equator highlighted)
       for (let lat = -60; lat <= 60; lat += 30) {
         const rr = Math.cos(lat * D2R), z = Math.sin(lat * D2R);
         for (let lon = 0; lon < 360; lon += 12) {
@@ -2488,7 +2488,7 @@ const Map3D = (function () {
               rr * Math.cos(a1), rr * Math.sin(a1), z, lat === 0);
         }
       }
-      // 经线
+      // Meridians
       for (let lon = 0; lon < 360; lon += 30) {
         const c0 = Math.cos(lon * D2R), s0 = Math.sin(lon * D2R);
         for (let lat = -90; lat < 90; lat += 12) {
@@ -2498,7 +2498,7 @@ const Map3D = (function () {
         }
       }
 
-      // 北向标记 = 世界天顶在当前视角下的落点
+      // North marker = where the world zenith lands in the current view
       const np = rot(0, 0, 1);
       if (np[2] > 0) {
         const nx = cx + np[0] * R, ny = cy + np[1] * R;
@@ -2524,37 +2524,37 @@ const Map3D = (function () {
     }
 
     function apply() {
-      // ★ 标记"这一小段时间由我们自己驱动视角"。
-      //   原因：高德的 setPitch / setRotation 是**带动画**的，动画期间会连续
-      //   触发 pitchchange / rotatechange，而 sync() 会把地图的**中间值**读回来
-      //   覆盖 state —— 于是我们刚设的目标值立刻被抢走，表现为
-      //   ① 拖动时状态反复回弹、手感极不稳定；② 点「复位」后停在半路
-      //   （实测复位后读数是俯仰 56°/方位 49°，而不是 50°/0°）。
-      //   这里的做法：驱动期间忽略俯仰/方位的回读（中心与缩放照常同步）。
+      // ★ Mark "the view is driven by us for this short period".
+      //   Reason: AMap setPitch / setRotation are **animated**; during the animation they fire
+      //   pitchchange / rotatechange continuously, and sync() reads the map's **intermediate values** back
+      //   over state — so the target just set is immediately taken over, showing as
+      //   ① state bouncing back repeatedly while dragging, extremely unstable feel; ② "reset" stopping halfway
+      //   (measured after reset: pitch 56°/bearing 49° instead of 50°/0°).
+      //   Approach here: ignore pitch/bearing read-back while driving (center and zoom still sync as usual).
       state.drivingView = true;
       clearTimeout(state.driveTimer);
       state.driveTimer = setTimeout(() => { state.drivingView = false; }, 700);
       const vp = state.viewport;
-      state.pitch = clampPitch(state.pitch);      // 统一夹住，别让 state 比底图还大
+      state.pitch = clampPitch(state.pitch);      // clamp uniformly, do not let state exceed the basemap
       if (vp && vp.kind === 'mercator') {
-        // 无底图模式：旋转与俯仰由我们自己的投影承担
+        // no-basemap mode: rotation and pitch are handled by our own projection
         vp.rot = state.bearing * Math.PI / 180;
         vp.pitchScale = Math.max(0.3, Math.cos(state.pitch * Math.PI / 180));
       } else if (map && map.setPitch) {
         try {
-          // ★ 第二个参数 true = **立即生效、不要动画**。
-          //   高德的 setPitch/setRotation 默认带动画，会在两个角度之间线性插值：
-          //   从 359° 设到 1° 时它会走 −358° 的"远路"，看起来就是
-          //   "我往右转 30°，它却向左转了 330°"。立即生效则没有插值。
+          // ★ Second argument true = **apply immediately, no animation**.
+          //   AMap setPitch/setRotation animate by default and interpolate linearly between the two angles:
+          //   going from 359° to 1° it takes the "long way" of −358°, which looks like
+          //   "I turned 30° right but it turned 330° left". Immediate application has no interpolation.
           map.setPitch(state.pitch, true);
           map.setRotation(state.bearing, true);
-        } catch (e) { /* 版本差异：忽略 */ }
+        } catch (e) { /* version differences: ignore */ }
       }
       render();
       scheduleDraw();
     }
 
-    // 拖动交互：相对增量，滑多少转多少（鼠标与触摸都支持）
+    // Drag interaction: relative deltas, the amount dragged is the amount turned (mouse and touch)
     let dragging = false, lastX = 0, lastY = 0;
     function beginDrag(x, y) { dragging = true; lastX = x; lastY = y; }
     function moveDrag(x, y) {
@@ -2587,11 +2587,11 @@ const Map3D = (function () {
       state.pitch = PITCH_HOME; state.bearing = 0; apply();
     });
 
-    // 滚轮：在球上滚动 = 改变**俯仰**（观察视角角度），不是缩放底图。
-    //   · stopPropagation 必须加：球挂在 container 里，不挡住就会冒泡到
-    //     container 的 wheel → 变成放大/缩小（建筑被"拉长"）。
-    //   · deltaMode：0=像素、1=行、2=页，换算成像素再乘灵敏度。
-    //   · 向上滚（deltaY<0）→ 抬高视角（俯仰变大）；向下滚 → 更接近俯视。
+    // Wheel: scrolling on the ball changes **pitch** (view angle), not basemap zoom.
+    //   · stopPropagation is required: the ball lives in container, otherwise it bubbles to
+    //     container's wheel → becomes zoom in/out (buildings get "stretched").
+    //   · deltaMode: 0=pixels, 1=lines, 2=pages; convert to pixels then multiply by sensitivity.
+    //   · scroll up (deltaY<0) → raise the view (pitch increases); scroll down → closer to top-down.
     const DEG_PER_PX_WHEEL = 0.05;
     box.addEventListener('wheel', (e) => {
       const unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? 100 : 1);
@@ -2608,9 +2608,9 @@ const Map3D = (function () {
     return { render, apply };
   }
 
-  /* ======================================================== 无底图时的交互 */
-  /** 记住当前观察位置。切换底图时会重建地图，用它来**无缝恢复**，
-   *  而不是把用户调好的位置复位（用户明确要求）。 */
+  /* ======================================================== Interaction without a basemap */
+  /** Remember the current observation position. The map is rebuilt when switching basemaps; this restores it **seamlessly**
+   *  rather than resetting the user's adjusted position (explicit user request). */
   function rememberView() {
     const vp = state.viewport;
     if (!vp) return;
@@ -2627,9 +2627,9 @@ const Map3D = (function () {
     container.addEventListener('mousedown', (e) => {
       dragging = true; lastX = e.clientX; lastY = e.clientY;
       container.style.cursor = 'grabbing';
-      // ★ 标记"交互中"，与高德模式一致：绘制降频 + 降细节。
-      //   旧实现在这里每个 mousemove 都直接 draw() —— 全量重绘没有任何节流，
-      //   真实鼠标一秒上百个事件就是上百次重绘，这正是"无底图也卡"的根因。
+      // ★ Mark "interacting", consistent with AMap mode: lower draw rate + less detail.
+      //   The old implementation called draw() directly on every mousemove here — full redraws with no throttling at all;
+      //   a real mouse produces hundreds of events per second = hundreds of redraws, the root cause of "laggy even without a basemap".
       state.interacting = true;
       clearTimeout(state.interactTimer);
       startInteractLoop();
@@ -2647,8 +2647,8 @@ const Map3D = (function () {
       const dx = e.clientX - lastX, dy = e.clientY - lastY;
       lastX = e.clientX; lastY = e.clientY;
       const s = vp.scale();
-      // 把屏幕位移换算回"未旋转 / 未压扁"的世界方向，
-      // 否则旋转或俯仰之后拖动方向会和手指不一致
+      // Convert the screen delta back to a "non-rotated / non-squashed" world direction,
+      // otherwise after rotation or pitch the drag direction will not match the finger
       let dxw = dx, dyw = dy;
       if (vp.rot) {
         const c = Math.cos(-vp.rot), sn = Math.sin(-vp.rot);
@@ -2660,7 +2660,7 @@ const Map3D = (function () {
       const wx = lonToWorldX(vp.center[0], s) - dxw;
       const wy = latToWorldY(vp.center[1], s) - dyw;
       vp.center = [worldXToLon(wx, s), worldYToLat(wy, s)];
-      scheduleDraw();          // 节流绘制（原为 draw()，每次事件全量重绘）
+      scheduleDraw();          // throttled draw (was draw(), a full redraw per event)
       rememberView();
     });
     container.addEventListener('wheel', (e) => {
@@ -2683,26 +2683,26 @@ const Map3D = (function () {
     }, { passive: false });
   }
 
-  /* ======================================================== 初始化 */
+  /* ======================================================== Init */
   async function init(container, opts) {
     const onStatus = opts.onStatus || (() => {});
-    state.onStatus = onStatus;      // 渲染后端（WebGL 瓦片加载）也要能报进度
-    // 诊断层：?diag=1 或控制台执行 Map3D.diag(true)；用 localStorage 记住，重载不丢
+    state.onStatus = onStatus;      // the render backend (WebGL tile loading) also needs to report progress
+    // Diagnostic layer: ?diag=1 or Map3D.diag(true) in the console; remembered in localStorage across reloads
     try {
       const q = new URLSearchParams(location.search).get('diag');
       state.diag = (q === '1') || (localStorage.getItem('lw.diag') === '1');
     } catch (e) { state.diag = false; }
-    state.requestDraw = scheduleDraw;  // 瓦片异步加载完成后要能主动请求重绘
-    // 切换底图时保留观察位置（详见 rememberView）
+    state.requestDraw = scheduleDraw;  // async tile load completion must be able to request a redraw
+    // keep the observation position when switching basemaps (see rememberView)
     const keep = (opts.preserveView !== false) ? state.lastView : null;
     state.host = container;
     state.loadErrors = [];
 
-    // ★ 重新初始化（切换底图）时必须丢掉旧画布。
-    //   app.js 的 reinitMap() 会先 host.innerHTML='' 清空宿主，此时旧画布
-    //   虽然还挂在 state 上，却已经不在文档里；而 ensureCanvas() 看到
-    //   state.canvas 非空就直接返回 —— 于是后面所有绘制都画到那块
-    //   看不见的旧画布上。实测表现：切到「无底图」整块地图空白。
+    // ★ Old canvas must be dropped on re-init (basemap switch).
+    //   app.js reinitMap() first clears the host with host.innerHTML='' — the old canvas
+    //   is still on state but no longer in the document, and ensureCanvas() returns early
+    //   because state.canvas is non-null — so all later drawing goes to that invisible old canvas.
+    //   Measured symptom: switching to "no basemap" left the whole map blank.
     state.canvas = null;
     state.ctx = null;
     state.amap = null;
@@ -2714,10 +2714,10 @@ const Map3D = (function () {
     state.viewport = vp;
     ensureCanvas();
 
-    /* 【2026-12-03】渲染后端（P0）：canvas2d 与 webgl 二选一，见 renderer.js。
-     * 现在只有 canvas2d 实现；请求 webgl 会自动退回，功能不受影响。
-     * 接口固定为 frame(ctx, vp, rect, state) → {cells,buildings,trees,ms}，
-     * P2 的 WebGL 后端只要实现同一个方法即可整体替换绘制，无需再动这里。 */
+    /* 【2026-12-03】Render backend (P0): canvas2d or webgl, see renderer.js.
+     * Only canvas2d is implemented now; requesting webgl falls back automatically, no functional impact.
+     * The interface is fixed as frame(ctx, vp, rect, state) → {cells,buildings,trees,ms};
+     * the P2 WebGL backend only needs to implement the same method to replace drawing wholesale, with no changes here. */
     if (window.Renderer) {
       const pick = window.Renderer.resolve();
       state.backendName = pick.kind;
@@ -2725,8 +2725,8 @@ const Map3D = (function () {
       state.gpuInfo = pick.cap;
       const hooks = {
         drawCells: drawCells, drawBuildings: drawBuildings, drawTrees: drawTrees,
-        /* WebGL 上下文丢失时的回退：销毁 GL 后端、重建 canvas2d、立即重绘。
-         * 同时让 renderer 记住本机以后都走 canvas2d，避免每次开图先炸一次。 */
+        /* Fallback on WebGL context loss: dispose the GL backend, rebuild canvas2d, redraw immediately.
+         * Also let renderer remember that this machine uses canvas2d from now on, avoiding a failure on every map open. */
         onLost: () => {
           try {
             if (state.backend && state.backend.dispose) state.backend.dispose();
@@ -2758,35 +2758,35 @@ const Map3D = (function () {
         vp.kind = 'amap';
         vp.amap = map;
         state.hasBasemap = true;
-        // ★ 2026-10-28：建筑画布优先挂成 AMap.CustomLayer —— 由高德在**它自己的渲染帧**
-        //   里回调我们 draw()，建筑和底图同一帧合成，彻底消掉"建筑慢半拍"。
-        //   失败（旧版本/无此 API）就退回原来的覆盖画布。
-        //   用 ?cl=0 可强制走旧模式做 A/B。
-        // ★ 2026-10-28：默认**不用** CustomLayer。
-        //   真机反馈：挂在 CustomLayer 上时，拖动过程中高德**不回调 render()**
-        //   （它只是平移自己那块图层画布），于是建筑/风场在拖动期间**完全不动**，
-        //   松手才跟上 —— 比原来更卡。改用「覆盖画布 + 自驱 rAF 循环」（见 startInteractLoop），
-        //   重绘不再依赖任何高德回调，拖动期间稳定 30~60 fps。
-        //   `?cl=1` 可切回 CustomLayer 做 A/B。
+        // ★ 2026-10-28: prefer mounting the building canvas as AMap.CustomLayer — AMap then calls draw()
+        //   inside **its own render frame**, so buildings and basemap composite in the same frame, eliminating the "half-beat lag".
+        //   If that fails (old version/no such API), fall back to the plain overlay canvas.
+        //   Use ?cl=0 to force the old mode for A/B.
+        // ★ 2026-10-28: **do not** use CustomLayer by default.
+        //   On-device feedback: when mounted on CustomLayer, AMap **does not call render()** during a drag
+        //   (it only pans its own layer canvas), so buildings/wind field **do not move at all** during the drag
+        //   and only catch up on release — worse than before. Switch to "overlay canvas + self-driven rAF loop" (see startInteractLoop),
+        //   so redraw no longer depends on any AMap callback and drags hold 30~60 fps.
+        //   `?cl=1` switches back to CustomLayer for A/B.
         const wantCL = new URLSearchParams(location.search).get('cl') === '1';
         let clOK = false;
         if (wantCL && window.AMap && window.AMap.CustomLayer) {
           try {
-            // 交给高德托管：先从宿主里摘掉（否则会变成"覆盖画布 + 图层"双份）
+            // Hand it to AMap: remove it from the host first (otherwise we get "overlay canvas + layer" twice)
             if (state.canvas.parentNode) state.canvas.parentNode.removeChild(state.canvas);
             const layer = new window.AMap.CustomLayer(state.canvas, {
               zIndex: 130, zooms: [3, 20],
             });
             layer.render = () => {
               if (state.suspendDraw) return;
-              // 同一套节流：交互中 ≤30 fps、静止 ≤25 fps，避免把主线程喂满
+              // Same throttling: ≤30 fps while interacting, ≤25 fps when idle, avoiding saturating the main thread
               const now = performance.now();
               const gap = state.interacting
                 ? Math.max(MIN_DRAW_INTERVAL_INTERACT, state.interactGap || 0)
                 : MIN_DRAW_INTERVAL;
               if (now - state.lastDraw < gap) return;
               state.lastDraw = now;
-              try { draw(); } catch (e) { /* 单帧异常不能拖垮底图 */ }
+              try { draw(); } catch (e) { /* a single frame error must not take down the basemap */ }
             };
             map.add(layer);
             state.customLayer = layer;
@@ -2796,18 +2796,18 @@ const Map3D = (function () {
             console.warn('[map3d] CustomLayer 挂载失败，退回覆盖画布', e);
           }
         }
-        if (!clOK) container.appendChild(state.canvas);   // 兜底：画布盖在底图上
+        if (!clOK) container.appendChild(state.canvas);   // fallback: canvas over the basemap
         const sync = () => {
           const c = map.getCenter();
           vp.center = [c.getLng(), c.getLat()];
           vp.zoom = map.getZoom();
           try {
-            // 自己驱动视角期间不回读俯仰/方位（见 apply() 里的说明）
+            // do not read back pitch/bearing while the view is driven by us (see apply())
             if (map.getPitch && !state.drivingView) state.pitch = map.getPitch();
             if (map.getRotation && !state.drivingView) state.bearing = map.getRotation();
-          } catch (e) { /* 忽略 */ }
-          // 标记"正在交互"：拖动/缩放期间按低细节画（见 drawBuildings），
-          // 停下来 260 ms 后恢复全质量并重画一次。
+          } catch (e) { /* ignore */ }
+          // Mark "interacting": draw at low detail during drag/zoom (see drawBuildings),
+          // and restore full quality with one redraw 260 ms after it stops.
           state.interacting = true;
           clearTimeout(state.interactTimer);
           state.interactTimer = setTimeout(() => {
@@ -2820,18 +2820,18 @@ const Map3D = (function () {
         };
         ['mapmove', 'move', 'zoom', 'moveend', 'zoomend', 'zoomchange',
          'rotatechange', 'pitchchange'].forEach((ev) => {
-          try { map.on(ev, sync); } catch (e) { /* 事件名可能不存在 */ }
+          try { map.on(ev, sync); } catch (e) { /* event name may not exist */ }
         });
         sync();
 
-        // ★ 无缝切换底图：之前调好的观察位置要恢复，不要复位
+        // ★ Seamless basemap switch: restore the previously adjusted observation position, do not reset
         if (keep) {
           try {
             map.setCenter(new window.AMap.LngLat(keep.center[0], keep.center[1]), true);
             map.setZoom(keep.zoom, true);
             map.setPitch(keep.pitch, true);
             map.setRotation(keep.bearing, true);
-          } catch (e) { /* 版本差异：忽略 */ }
+          } catch (e) { /* version differences: ignore */ }
           state.pitch = keep.pitch;
           state.bearing = keep.bearing;
           sync();
@@ -2839,16 +2839,16 @@ const Map3D = (function () {
                        keep.center, keep.zoom, keep.pitch + '°', keep.bearing + '°');
         }
 
-        // 视角控制器
+        // view controller
         state.orbit = createOrientationWidget(container, map);
 
-        // 接管拖动并按固定频率提交位移（见 installDragThrottle 的说明）
+        // take over dragging and commit deltas at a fixed rate (see installDragThrottle)
         installDragThrottle(container, map);
 
-        // 建筑一律由本渲染器绘制（见 tryLoadAmap 的说明）。
-        // useAmap3D 只用来记录"底图是否支持俯仰"，不再用来关掉自绘建筑。
+        // Buildings are always drawn by this renderer (see tryLoadAmap).
+        // useAmap3D only records "whether the basemap supports pitch" and no longer turns off self-drawn buildings.
         state.useAmap3D = false;
-        // 顺手探测一次浏览器是否在用软件渲染，结果会显示在页面上
+        // Also probe once whether the browser is using software rendering; the result is shown on the page
         state.softwareGL = detectSoftwareGL();
         if (state.softwareGL) {
           console.warn('[map3d] 浏览器疑似软件渲染（未启用硬件加速），'
@@ -2872,7 +2872,7 @@ const Map3D = (function () {
       bindManualInteraction(container, vp);
       state.orbit = createOrientationWidget(container, null);
       if (keep) {
-        // 无缝切换：沿用原来的中心/缩放/俯仰/方位，不再重新适配视野
+        // seamless switch: keep the previous center/zoom/pitch/bearing and do not re-fit the view
         vp.center = [keep.center[0], keep.center[1]];
         vp.zoom = keep.zoom;
         state.pitch = keep.pitch;
@@ -2885,8 +2885,8 @@ const Map3D = (function () {
       draw();
     }
 
-    // 无底图模式：把画布底色改成白色 —— 深色底与风场最低档的深蓝太接近，
-    // 分不清"没数据"和"低风速"，白色底一眼就能看出哪里没有数据。
+    // No-basemap mode: make the canvas background white — the dark background is too close to the lowest wind level dark blue,
+    // making "no data" and "low wind speed" indistinguishable; a white background shows missing data at a glance.
     const wrap = container.parentElement;
     if (wrap) wrap.classList.toggle('no-basemap', !state.hasBasemap);
 
@@ -2909,14 +2909,14 @@ const Map3D = (function () {
     const spanLon = e - w;
     const zLon = Math.log2(rect.width / (TILE * spanLon / 360));
     const yN = latToWorldY(n, 1), yS = latToWorldY(s, 1);
-    // 俯仰会把地面在纵向压扁（pitchScale = cos(pitch)），
-    // 适配时要把它算进去，否则视口上下会空出很大一块。
+    // Pitch vertically compresses the ground (pitchScale = cos(pitch)),
+    // so it must be included when fitting, otherwise a large empty area appears at the top/bottom of the viewport.
     const zLat = Math.log2(rect.height /
       (TILE * (yS - yN) * Math.max(0.3, vp.pitchScale || 1)));
     vp.zoom = Math.max(9, Math.min(18, Math.min(zLon, zLat) - 0.1));
   }
 
-  /* ======================================================== 对外接口 */
+  /* ======================================================== Public interface */
   function render() { draw(); }
   function redraw() { draw(); }
 
@@ -2929,14 +2929,14 @@ const Map3D = (function () {
       const w = meta.west + dl, e = meta.east + dl;
       const s = meta.south + dt, n = meta.north + dt;
       try {
-        // 俯仰后地面视野变大、域看着变小：把边界**收窄**（等效拉近）。
-        // ⚠️ 不能用 setZoom(getZoom()+0.55)：那样每调一次视野就再加一次，
-        //    实测连点几次 fit 后 zoom 会从 12.8 一路涨到 15.2。
-        //    收窄边界的写法是幂等的。
+        // After pitch the ground view grows and the domain looks smaller: **narrow** the bounds (equivalent to zooming in).
+        // ⚠️ Do not use setZoom(getZoom()+0.55): that adds again on every fit,
+        //    measured zoom climbing from 12.8 to 15.2 after a few fits.
+        //    Narrowing the bounds is idempotent.
         const cx = (w + e) / 2, cy = (s + n) / 2;
         const k = state.pitch > 15 ? 0.74 : 1.0;
         const hw = (e - w) / 2 * k, hh = (n - s) / 2 * k;
-        // 中心再往南压一点：视线向北看，倾斜出来的城市体块正好落在中上部
+        // Push the center a bit further south: the view looks north, so the tilted city volumes land in the upper-middle part
         const shift = (n - s) * 0.06;
         state.amap.setBounds(new window.AMap.Bounds(
           new window.AMap.LngLat(cx - hw, cy - hh - shift),
@@ -2955,14 +2955,14 @@ const Map3D = (function () {
   function toggleTrees(v) { state.showTrees = v; scheduleDraw(); }
   function treeCount() { return state.trees ? state.trees.length : 0; }
 
-  /** 设置渲染质量。格子数很多时，把每格最小像素尺寸调大以省算力。 */
+  /** Set render quality. With many cells, raise the minimum pixel size per cell to save compute. */
   function setMaxCells(n) {
     state.maxCells = n;
     scheduleDraw();
   }
 
-  /** 屏幕像素 → 该处格子的值（悬停用）。
-   *  前端持有完整数据，直接查表，无需网络请求。 */
+  /** Screen pixels → grid value at that point (for hover).
+   *  The frontend holds the full data and looks it up directly, no network request needed. */
   function pickAt(px, py) {
     const meta = state.gridMeta;
     const vp = state.viewport;
@@ -3035,15 +3035,15 @@ const Map3D = (function () {
     setLegend, setHoverCallback, setDrawCallback, fitToDomain, pickAt,
     toggleBuildings, toggleWind, toggleTrees, pickTree, treeCount, setMaxCells, info,
     redrawAll: draw,
-    /* ---- 视角控制 ----
-     * 原来为「小区精算」的框选加的正俯视约束（框选已随该功能删除），
-     * 但 getView/setView 仍在用（顶部视角控件要读当前俯仰/方位）。
+    /* ---- View control ----
+     * The top-down constraint was added for the box selection of "community fine calculation" (that feature is gone),
+     * but getView/setView are still in use (the top view controls read the current pitch/bearing).
      */
     getView: () => ({ pitch: state.pitch, bearing: state.bearing }),
 
-    /** 调试：在高德地图上放一个**高德自己的** Marker，再和我们的投影对比。
-     *  用来判断"俯仰下高德的渲染与它自己的 lngLatToContainer 是否一致"。
-     *  返回两者的屏幕坐标与差值（px）。 */
+    /** Debug: place **AMap's own** Marker on the map and compare it with our projection.
+     *  Used to judge "whether AMap rendering under pitch agrees with its own lngLatToContainer".
+     *  Returns both screen coordinates and their difference (px). */
     markerProbe: (lon, lat) => {
       const m = state.amap;
       const vp = state.viewport;
@@ -3080,9 +3080,9 @@ const Map3D = (function () {
       return state.diag;
     },
 
-    /** 调试：带底图时比较"仿射近似"与"逐点 lngLatToContainer"的像素误差。
-     *  在视口内取 n×n 网格点，返回最大/平均误差（px）。正常应 < 1 px；
-     *  若变大，说明该缩放级别下局部线性假设不成立，需要减小采样步长或加大采样点。 */
+    /** Debug: with a basemap, compare the pixel error of the "affine approximation" against "per-point lngLatToContainer".
+     *  Samples an n×n grid inside the viewport and returns max/mean error (px). Normally it should be < 1 px;
+     *  a larger value means the local linearity assumption fails at that zoom, so reduce the sampling step or add sample points. */
     projProbe: (n) => {
       n = n || 5;
       const vp = state.viewport;
@@ -3108,19 +3108,19 @@ const Map3D = (function () {
                meanPx: cnt ? Math.round(sumE / cnt * 100) / 100 : 0,
                zoom: Math.round(vp.zoom * 100) / 100 };
     },
-    /** 围绕**容器像素点**缩放（放大 factor>0 / 缩小 factor<0），保持该点下的地物不动。
+    /** Zoom around a **container pixel point** (factor>0 zooms in / factor<0 zooms out), keeping the feature under that point fixed.
      *
-     *  ⚠️ 实测踩过的两个坑（都不要重犯）：
-     *  ① `setZoomAndCenter(zoom, center, true, new AMap.Pixel(x,y))` 的**第 4 个参数
-     *     会被高德忽略** —— 实测锚点漂了约 1200 px，等于每次都缩到"旧中心"。
-     *  ② 用 `containerToLngLat` 反算锚点经纬度、再按 `2^Δzoom` 缩放偏移量的**解析公式
-     *     也对不上**（漂 ~165 px）—— 它假定底图是理想墨卡托，而实际有偏差。
+     *  ⚠️ Two measured pitfalls (do not repeat them):
+     *  ① The **4th argument** of `setZoomAndCenter(zoom, center, true, new AMap.Pixel(x,y))` **is ignored by AMap**
+     *     — measured anchor drift of ~1200 px, i.e. it zoomed to the "old center" every time.
+     *  ② Computing the anchor lon/lat with `containerToLngLat` and then scaling the offset by `2^Δzoom` with an **analytic formula
+     *     also does not match** (drift ~165 px) — it assumes the basemap is an ideal Mercator, which it is not.
      *
-     *  正确做法（实测漂移 **0 px**）：只用 2 参数形式，自己算新中心 ——
-     *    用同一坐标系里"每像素经纬度"的**局部比例**（在中心附近各取 100 px 采样），
-     *    则缩放 N 级后，要让像素点 P 下的地物不动，中心需要移动
-     *        (P − 中心) · (1 − 2^-N)   像素
-     *    （推导：P 相对中心的偏移量在缩放后变成 ×2^-N，要补回差额 ×(1−2^-N)）
+     *  Correct approach (measured drift **0 px**): use only the 2-argument form and compute the new center ourselves —
+     *    using the **local ratio** of "lon/lat per pixel" in the same coordinate system (sample 100 px each way near the center),
+     *    after zooming by N levels, keeping the feature under pixel point P fixed requires moving the center by
+     *        (P − center) · (1 − 2^-N)   pixels
+     *    (derivation: the offset of P from the center becomes ×2^-N after zoom, and the difference to restore is ×(1−2^-N))
      */
     zoomAtPixel: (px, py, factor) => {
       const map = state.amap;
@@ -3131,12 +3131,12 @@ const Map3D = (function () {
       if (Math.abs(next - cur) < 0.01) return cur;
       const c = map.getCenter();
       const cp = map.lngLatToContainer(new window.AMap.LngLat(c.getLng(), c.getLat()));
-      // 局部比例：在中心附近取 100 px 的两个方向采样，避免受非线性影响
+      // Local ratio: sample 100 px in both directions near the center to avoid nonlinearity
       const p0 = map.containerToLngLat(new window.AMap.Pixel(cp.x, cp.y));
       const p1 = map.containerToLngLat(new window.AMap.Pixel(cp.x + 100, cp.y));
       const p2 = map.containerToLngLat(new window.AMap.Pixel(cp.x, cp.y + 100));
       const dLonPerPx = (p1.getLng() - p0.getLng()) / 100;
-      const dLatPerPx = (p2.getLat() - p0.getLat()) / 100;   // 已含负号
+      const dLatPerPx = (p2.getLat() - p0.getLat()) / 100;   // already includes the negative sign
       if (!isFinite(dLonPerPx) || !isFinite(dLatPerPx)) return cur;
       const k = 1 - Math.pow(2, cur - next);                 // = 1 − 2^-N
       const newC = new window.AMap.LngLat(
@@ -3145,7 +3145,7 @@ const Map3D = (function () {
       try {
         map.setZoomAndCenter(next, newC, true);
       } catch (e) {
-        return cur;                                          // 版本差异：忽略
+        return cur;                                          // version differences: ignore
       }
       scheduleDraw();
       return next;
@@ -3161,11 +3161,11 @@ const Map3D = (function () {
       draw();
       return { pitch: state.pitch, bearing: state.bearing };
     },
-    /** 对齐体检：在带俯仰时抽样比较"底图投影"与"我们渲染用的投影"。
+    /** Alignment check: with pitch, sample and compare "basemap projection" against "the projection we render with".
      *
-     *  起因：用户反馈"风场格子/建筑看着有点悬浮、不贴底图"。
-     *  若两者用的是同一个投影，误差应为 0；出现系统性偏差就说明有问题。
-     *  控制台执行 `Map3D.debugAlign()` 可看到逐点误差（像素）。
+     *  Origin: user feedback "wind cells/buildings look slightly floaty, not attached to the basemap".
+     *  If both use the same projection the error should be 0; a systematic deviation means a problem.
+     *  Run `Map3D.debugAlign()` in the console to see per-point error (pixels).
      */
     debugAlign: (n) => {
       const vp = state.viewport;
@@ -3202,13 +3202,13 @@ const Map3D = (function () {
                kind: vp.kind, samples: pts.length,
                横向误差: stat(dxa), 纵向误差: stat(dya), 明细: pts.slice(0, 6) };
     },
-    /** 挤出精度体检：**直接对比新旧两种算法**与真实投影的误差。
+    /** Extrusion accuracy check: **directly compare the old and new algorithms** against the real projection error.
      *
-     *  真实值：把经纬度抬高 h 米（纬度减 h/111320）后用底图投影 —— 这是"正确顶端"。
-     *  旧算法：屏幕空间纯竖直位移 `y − h·sin(pitch)/米每像素`（正交近似）。
-     *  新算法：`buildHeightShiftFrame` 采样出来的高度位移场 × h。
+     *  Truth: raise lon/lat by h meters (latitude minus h/111320) and project with the basemap — the "correct top".
+     *  Old algorithm: purely vertical screen-space shift `y − h·sin(pitch)/metersPerPixel` (orthographic approximation).
+     *  New algorithm: the height shift field sampled by `buildHeightShiftFrame` × h.
      *
-     *  控制台执行 `App.debug().Map3D.debugExtrudeCheck()` 即可看到改进量。
+     *  Run `App.debug().Map3D.debugExtrudeCheck()` in the console to see the improvement.
      */
     debugExtrudeCheck: (h) => {
       const vp = state.viewport;
@@ -3250,8 +3250,8 @@ const Map3D = (function () {
                                     dy: +mx('新_误差px', 1).toFixed(2) },
                样本: rows };
     },
-    /** 诊断出口：拿到底图实例与内部状态，便于在控制台做性能对照实验。
-     *  例如 Map3D.debug().map.setFeatures(['bg','road']) 临时关掉标注。 */
+    /** Diagnostics exit: get the basemap instance and internal state for performance experiments in the console.
+     *  e.g. Map3D.debug().map.setFeatures(['bg','road']) temporarily disables labels. */
     debug: () => ({ map: state.amap, state: state, viewport: state.viewport }),
   };
 })();

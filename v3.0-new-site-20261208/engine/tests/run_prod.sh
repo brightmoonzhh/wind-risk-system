@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 # =====================================================================
-# run_prod.sh —— URock 引擎「生产运行」唯一入口（上线用）
+# run_prod.sh —— the only "production run" entry point of the URock engine (for go-live)
 #
-# 设计原则
-#   1) 开关全部固化在这里，不靠人记：现行生效的开关写死，探针全部 unset。
-#   2) 每次运行留可追溯信息：环境、5 个关键文件哈希、耗时、退出码，
-#      落在 <out>.log 与 <out>/run_meta.json。
-#   3) 不做任何"聪明事"：不自动删旧结果、不自动改参数、失败返回非 0。
+# Design principles
+#   1) All switches are pinned here, not left to memory: switches in effect are hard-coded, all probes are unset.
+#   2) Every run leaves traceable information: environment, hashes of 5 key files, elapsed time, exit code,
+#      written to <out>.log and <out>/run_meta.json.
+#   3) No "clever" behavior: no auto-deleting old results, no auto-changing parameters, non-zero exit on failure.
 #
-# 用法
-#   ./run_prod.sh -b <buildings.fgb> -o <out_dir> [选项...]
+# Usage
+#   ./run_prod.sh -b <buildings.fgb> -o <out_dir> [options...]
 #
-#   -b, --buildings  建筑 fgb（必填，含 THE_GEOM）
-#   -o, --out        输出目录（必填；已存在且非空时需 -f）
-#   -r, --res        网格分辨率 m（默认 15）
-#       --dz         竖向步长（默认 3）
-#       --cap        建筑高度封顶（默认 150）
-#       --dir        风向（默认 330）
-#       --speed      风速（默认 10）
-#       --ref-height 风速参考高度 m（默认 10；幂律廓线取 V(z)=V_ref·(z/z_ref)^p）
-#       --profile    风廓线：power（默认）/ urban / user
-#       --profile-file  user 廓线的 CSV（两列：高度 m, 风速 m/s，无表头）
-#       --zout       输出高度（默认 1.5）
-#       --max-iter   最大迭代（默认 2000）
-#       --threshold  收敛阈值（默认 1e-4）
-#       --ref        给定时跑完自动 accept15 对比该基线（如 v15_w47b）
-#   -f, --force      out 目录非空也继续（会混入旧文件，慎用）
-#   -h, --help       帮助
+#   -b, --buildings  buildings fgb (required, contains THE_GEOM)
+#   -o, --out        output directory (required; needs -f when it exists and is non-empty)
+#   -r, --res        grid resolution in m (default 15)
+#       --dz         vertical step (default 3)
+#       --cap        building height cap (default 150)
+#       --dir        wind direction (default 330)
+#       --speed      wind speed (default 10)
+#       --ref-height wind speed reference height in m (default 10; power-law profile takes V(z)=V_ref·(z/z_ref)^p)
+#       --profile    wind profile: power (default) / urban / user
+#       --profile-file  CSV of the user profile (two columns: height m, wind speed m/s, no header)
+#       --zout       output height (default 1.5)
+#       --max-iter   max iterations (default 2000)
+#       --threshold  convergence threshold (default 1e-4)
+#       --ref        when given, run accept15 against that baseline after finishing (e.g. v15_w47b)
+#   -f, --force      continue even if the out directory is non-empty (old files get mixed in, use with care)
+#   -h, --help       help
 #
-# 退出码：0=跑完；非 0=halo_run 的原样退出码（4=产物缺失、5=异常…）
+# Exit codes: 0=finished; non-zero = halo_run exit code as-is (4=missing artifacts, 5=exception…)
 # =====================================================================
 set -uo pipefail
 
@@ -97,9 +97,9 @@ export LIWANWIND_CITY_CACHE=1
 export LIWANWIND_CITY_CACHE_DIR="${LIWANWIND_CITY_CACHE_DIR:-$LW_WORK_DIR/city_cache}"
 export LIWANWIND_NO_VEG="${LIWANWIND_NO_VEG:-1}"
 
-# 【2026-10-28】A 路验证开关：`=1` 会让负索引不回绕（=修正原版疑似 bug）。
-#   已实测与默认路径**逐位相同**（docs/已知问题.md 问题 1），但生产必须显式清零，
-#   否则运维 shell 里残留的变量会静默改变行为。
+# 【2026-10-28】A-path verification switch: `=1` stops negative indices from wrapping (= fixes a suspected bug in the original).
+#   Measured **bitwise identical** to the default path (docs/已知问题.md issue 1), but production must zero it explicitly,
+#   otherwise leftover variables in an ops shell would silently change behavior.
 export LIWANWIND_LINIDX_NO_WRAP=0
 
 unset LIWANWIND_STAGE_TRACE LIWANWIND_STAGE_TRACE_MIN LIWANWIND_IW_STMT_TRACE \

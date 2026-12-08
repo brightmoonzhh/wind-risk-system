@@ -1,7 +1,8 @@
-/* 管理后台（2026-12-04）
- * 令牌只放在内存：登录页用 sessionStorage 做一次性交接，管理页读走即删。
- * 因此刷新页面 = 没有令牌 = 必须重新登录（2026-12-04 要求）。
- * 所有接口都带 Authorization: Bearer <token>；服务端还会校验 role=admin。
+/* Admin console (2026-12-04)
+ * The token lives in memory only: the login page uses sessionStorage for a one-shot handoff,
+ * and the admin page deletes it as soon as it is read.
+ * So refreshing the page = no token = must log in again (2026-12-04 requirement).
+ * Every request carries Authorization: Bearer <token>; the server additionally checks role=admin.
  */
 (function () {
   'use strict';
@@ -18,7 +19,7 @@
       if (t) { TOKEN = t; ME = u; }
       sessionStorage.removeItem('lw.admin.handoff');
       sessionStorage.removeItem('lw.admin.who');
-    } catch (e) { /* 隐私模式 */ }
+    } catch (e) { /* private mode */ }
   })();
 
   function token() { return TOKEN; }
@@ -55,7 +56,7 @@
     });
   }
 
-  /* ---------------------------------------------------------------- 弹窗 */
+  /* ---------------------------------------------------------------- dialog */
   function dialog(title, fields, onOk, okText, danger) {
     $('dlg-title').textContent = title;
     var body = $('dlg-body');
@@ -100,7 +101,7 @@
   }
   $('dlg-cancel').onclick = function () { $('dlg').classList.add('hidden'); };
 
-  /* ------------------------------------------------------------ 账号管理 */
+  /* ------------------------------------------------------------ account management */
   function fmtTime(t) { return t ? String(t).replace('T', ' ').slice(0, 19) : '—'; }
 
   function loadUsers() {
@@ -120,12 +121,13 @@
           '<td class="mono">' + fmtTime(u.password_changed_at) + '</td>' +
           (u.role === 'admin'
             ? (u.user === me()
-                // 自己的账号：跟用户行**同样的按钮与弹窗**（可改账号名、可改密码）
+                // own account: **the same buttons and dialogs as a user row** (can change the account name and password)
                 ? '<td><button class="btn mini" data-act="edit">改账号/密码</button></td>'
                 : '<td class="muted">管理员账号不可修改 / 删除</td>')
             : '<td><button class="btn mini" data-act="edit">改账号/密码</button>' +
               '<button class="btn mini danger" data-act="del">删除</button></td>');
-        // 管理员行没有按钮（服务端也会拒绝），这里必须判空，否则会中断整个列表渲染
+        // admin rows have no buttons (the server rejects them too); this must be null-checked,
+        // otherwise the whole list rendering aborts
         const editBtn = tr.querySelector('[data-act="edit"]');
         const delBtn = tr.querySelector('[data-act="del"]');
         if (editBtn) editBtn.onclick = function () {
@@ -153,7 +155,7 @@
   }
 
   $('btn-new-user').onclick = function () {
-    // 只建"用户"账号：管理员账号不能在这里新增（服务端也会强制 role=user）
+    // only "user" accounts can be created here: admin accounts cannot be added here (the server also forces role=user)
     dialog('新建用户账号', [
       { name: 'user', label: '账号名', placeholder: '3–32 位字母数字_.-' },
       { name: 'password', label: '密码', type: 'password',
@@ -164,7 +166,7 @@
     }, '创建');
   };
 
-  /* ------------------------------------------------------------ 历史记录 */
+  /* ------------------------------------------------------------ history records */
   function fmtBytes(n) {
     n = Number(n) || 0;
     if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(2) + ' GB';
@@ -215,7 +217,7 @@
 
   $('btn-refresh-hist').onclick = function () { loadHistory(); };
 
-  /* ------------------------------------------------------------ 视图切换 */
+  /* ------------------------------------------------------------ view switching */
   document.querySelectorAll('.nav-item').forEach(function (b) {
     b.onclick = function () {
       document.querySelectorAll('.nav-item').forEach(function (x) {
@@ -239,9 +241,9 @@
     });
   }
 
-  /* ------------------------------------------------------------ 启动 */
+  /* ------------------------------------------------------------ startup */
   if (!token()) {
-    // 刷新页面 / 直接访问：没有令牌 → 回登录页重新登录
+    // page refresh / direct access: no token → go back to the login page and log in again
     location.replace('/');
   } else {
     $('who').textContent = ME ? ('管理员：' + ME) : '';

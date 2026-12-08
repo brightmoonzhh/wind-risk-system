@@ -5,18 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>荔湾区大风风险图 · URock 风场模拟</title>
 
-<!-- 渲染：自带墨卡托投影 + Canvas 逐格绘制（全部在前端完成）。
-     底图（高德）是可选的视觉参考，加载失败也不影响风场显示。
-     脚本带 ?v= 版本号：调试期间改前端后必须让浏览器重新下载。 -->
+<!-- Rendering: built-in Mercator projection + per-cell Canvas drawing (all done on the frontend).
+     The basemap (AMap) is an optional visual reference; a load failure does not affect the wind field display.
+     Scripts carry a ?v= version number: after changing the frontend during debugging, the browser must re-download. -->
 <link rel="stylesheet" href="/static/style.css?v=20261205a">
 </head>
 <body class="pre-auth">
 
-<!-- ===================== 登录页（2026-10-29） =====================
-     地球在右半边（只露左半个），左侧标题、右侧白色半透明登录框。
-     登录成功后 login.js 播 3 秒"飞向荔湾"的转场（先缩到整球可见 → 转到中国
-     → 俯冲到荔湾），期间 app.js 并行加载地图 / 风场 / 建筑；转场末尾压一次
-     黑屏，再露出首页。 -->
+<!-- ===================== Login page (2026-10-29) =====================
+     The globe occupies the right half (only its left half is shown); title on the left, white translucent login box on the right.
+     After a successful login, login.js plays a 3-second "fly to Liwan" transition (first zoom out until the whole globe is
+     visible → rotate to China → dive to Liwan); during this, app.js loads the map / wind field / buildings in parallel; the
+     transition ends with a black screen, then the home page is revealed. -->
 <div id="login-screen">
   <canvas id="login-canvas"></canvas>
   <div class="login-hud" aria-hidden="true"></div>
@@ -39,7 +39,7 @@
         <span class="lb-title" id="lb-title">系统登录</span>
         <span class="lb-tag" id="lb-tag">SECURE ACCESS</span>
       </div>
-      <!-- 2026-12-04：用户登录 / 管理员登录 分开。管理员登录后只进 /admin 管理页 -->
+<!-- 2026-12-04: user login / admin login are separate. After admin login, only the /admin management page is entered -->
       <div class="lb-tabs" id="lb-tabs">
         <button type="button" class="lb-tab active" data-role="user">用户登录</button>
         <button type="button" class="lb-tab" data-role="admin">管理员登录</button>
@@ -56,7 +56,7 @@
       </label>
       <button id="login-btn" class="lb-submit" type="submit">
         <span>登 录</span>
-        <!-- 登录成功时按钮会缩成绿球，并在球内按笔画顺序画出这个白勾（2026-10-29） -->
+<!-- On successful login the button shrinks into a green ball, and this white check is drawn inside it in stroke order (2026-10-29) -->
         <svg class="lb-check" viewBox="0 0 32 32" aria-hidden="true">
           <path d="M8.5 16.8 L13.8 22.4 L23.8 10.6" />
         </svg>
@@ -78,12 +78,12 @@
       <button class="nav-tab active" data-view="current">当前风场</button>
       <button class="nav-tab" data-view="history">历史记录</button>
     </nav>
-    <!-- 出图入口（常驻顶栏）：结果统计面板里也有一个，但那个要往下滚才看得到 -->
+<!-- Figure export entry (always in the top bar): there is one in the result stats panel too, but that one requires scrolling down -->
     <button id="btn-figure-top" class="secondary nav-figure" title="把当前结果出成风速图 / 风险区域图">出图工作台</button>
-    <!-- 使用说明（2026-11-11）：站内覆盖层，讲计算逻辑、输入参数与结果可信度。
-         和出图工作台一样懒加载（help.js / help.css），不占首屏体积。 -->
+<!-- Help (2026-11-11): an in-site overlay covering the calculation logic, input parameters and result confidence.
+     Lazy-loaded like the figure workbench (help.js / help.css), so it does not add to the first-screen size. -->
     <button id="btn-help-top" class="secondary nav-help" title="计算逻辑、输入参数与结果可信度说明">使用说明</button>
-    <!-- 修改密码（2026-11-25）：自助改密，需要旧密码；改完其它页面登录失效 -->
+<!-- Change password (2026-11-25): self-service password change, requires the old password; afterwards logins on other pages become invalid -->
     <button id="btn-pwd-top" class="secondary nav-help" title="修改当前账号的登录密码">修改密码</button>
   </div>
 </header>
@@ -104,8 +104,8 @@
         <div class="hint">对应蒲福风级 <b id="beaufort">5</b> 级</div>
       </div>
 
-      <!-- 风速参考高度（2026-11-12 放开给用户）：引擎里就是幂律廓线的 z_ref，
-           V(z) = V_ref·(z/z_ref)^p。改这个值会改变同一风速下 1.5 m 处的风速。 -->
+<!-- Wind speed reference height (exposed to users on 2026-11-12): this is the z_ref of the power-law profile in the engine,
+     V(z) = V_ref·(z/z_ref)^p. Changing this value changes the wind speed at 1.5 m for the same input wind speed. -->
       <div class="field">
         <label for="ref-height">风速参考高度（离地，m）</label>
         <div class="row">
@@ -116,8 +116,8 @@
         <div class="hint">默认 10 m；改高度后同一风速在 1.5 m 处的结果会变</div>
       </div>
 
-      <!-- 风廓线（2026-11-18 放开）：插件自带 power / urban 两套预设，
-           外加 user（用户自己给高度-风速表；**绝对风速，输入风速不生效**）。 -->
+<!-- Wind profile (exposed on 2026-11-18): the plugin ships two presets, power / urban,
+     plus user (the user supplies a height-wind speed table; **absolute wind speeds, the input wind speed has no effect**). -->
       <div class="field">
         <label for="profile-type">风廓线</label>
         <div class="row profile-row">
@@ -142,12 +142,12 @@
           </div>
 
           <div class="compass-input">
-            <!-- 十进制度（默认）：步进 1°，也可直接敲小数 -->
+<!-- Decimal degrees (default): step 1°; decimals can also be typed directly -->
             <div class="dir-mode" id="dir-dec">
               <input type="number" id="direction" min="0" max="359.99" step="1" value="180">
               <span class="unit">°</span>
             </div>
-            <!-- 度分秒 -->
+<!-- Degrees / minutes / seconds -->
             <div class="dir-mode hidden" id="dir-dms">
               <input type="number" id="dir-dd" min="0" max="359" step="1" value="180">
               <span class="unit">°</span>
@@ -194,14 +194,14 @@
       <div class="hint small" id="cache-hint"></div>
     </section>
 
-    <!-- 计算进度：紧贴「开始计算」按钮下方（2026-10-29 用户要求挪到这里） -->
+<!-- Calculation progress: directly below the Start calculation button (moved here at the user's request, 2026-10-29) -->
     <section class="panel">
       <h2>计算进度</h2>
       <div id="status" class="status idle">
         <div class="status-line"><span id="status-text">等待输入</span></div>
         <div class="progress"><div class="bar" id="progress-bar"></div></div>
         <div class="hint small" id="status-meta"></div>
-        <!-- 取消：仅在任务排队/运行中显示（两次点击确认，避免误触） -->
+<!-- Cancel: shown only while the task is queued/running (two-click confirmation to avoid accidental clicks) -->
         <button id="cancel" class="secondary danger hidden">取消计算</button>
       </div>
       <details id="log-wrap" class="hidden">
@@ -245,7 +245,7 @@
         </table>
         <h3>分级面积占比</h3>
         <div id="level-bars"></div>
-        <!-- 出图：打开出图工作台（风速图 / 风险区域图） -->
+<!-- Figure export: opens the figure workbench (wind speed map / risk area map) -->
         <button id="btn-figure" class="secondary" style="margin-top:12px;width:100%">出图（风速图 / 风险区域图）</button>
       </div>
     </section>
@@ -304,7 +304,7 @@
 
 </div>
 
-<!-- ===================== 修改密码（2026-11-25） ===================== -->
+<!-- ===================== Change password (2026-11-25) ===================== -->
 <div id="pwd-modal" class="pm-back hidden">
   <div class="pm-box" style="width:min(430px,92vw)" role="dialog" aria-modal="true" aria-labelledby="pwd-title">
     <div class="pm-head">
@@ -339,9 +339,9 @@
   </div>
 </div>
 
-<!-- ===================== 自定义风廓线（2026-11-18） =====================
-     悬挂界面：像 Excel 的高度-风速两列表格，可手填、可从 Excel 粘贴、
-     也可上传 .xlsx / .csv 导入；**只有点「保存」才会启用**（取消则丢弃）。 -->
+<!-- ===================== Custom wind profile (2026-11-18) =====================
+     Modal: an Excel-like two-column height-wind speed table; can be filled in by hand, pasted from Excel,
+     or imported by uploading .xlsx / .csv; **applied only after clicking Save** (Cancel discards it). -->
 <div id="profile-modal" class="pm-back hidden">
   <div class="pm-box" role="dialog" aria-modal="true" aria-labelledby="pm-title">
     <div class="pm-head">
@@ -381,7 +381,7 @@
 <script src="/static/renderer.js?v=20261205a"></script>
 <script src="/static/map3d.js?v=20261205a"></script>
 <script src="/static/history.js?v=20261205a"></script>
-<!-- 登录页：世界轮廓数据 + 地球/转场动画（必须在 app.js 之前） -->
+<!-- Login page: world outline data + globe/transition animation (must come before app.js) -->
 <script src="/static/world.js?v=20261205a"></script>
 <script src="/static/login.js?v=20261205a"></script>
 <script src="/static/app.js?v=20261205a"></script>

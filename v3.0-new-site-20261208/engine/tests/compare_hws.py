@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""对比两套 HWS 结果（新旧站 / 两次运行），输出可直接写进报告的误差统计。
+"""Compare two HWS result sets (new/old site, or two runs) and print error statistics that can go straight into a report.
 
-支持两种输入
-------------
-1) 两个 GeoTIFF（同一 15 m 网格，最佳）：逐格比较，掩膜取 nodata/极值。
-2) 两个 fgb（URock 点表，字段 HWS）：按坐标四舍五入到 0.01 m 配对。
+Supported inputs
+----------------
+1) Two GeoTIFFs (same 15 m grid, best): cell-by-cell comparison, masked by nodata/extremes.
+2) Two fgb files (URock point tables, field HWS): paired by coordinates rounded to 0.01 m.
 
-用法
-----
+Usage
+-----
     python compare_hws.py --a 新站.tif --b 旧站.tif
     python compare_hws.py --a 新站/z1_5/urock_output.fgb --b 旧站/z1_5/urock_output.fgb --csv out.csv
 
-输出
-----
-    · 控制台摘要：max/mean/p50/p90/p99 |Δ|、超阈值格数（0.01 / 0.1 / 0.5 / 1.0）
-    · 最差 10 格（坐标 + 两边值 + Δ）
-    · --csv：逐点明细（x, y, a, b, delta, abs_delta）
+Output
+------
+    · Console summary: max/mean/p50/p90/p99 |Δ|, cells over threshold (0.01 / 0.1 / 0.5 / 1.0)
+    · Worst 10 cells (coordinates + both values + Δ)
+    · --csv: per-point detail (x, y, a, b, delta, abs_delta)
 """
 
 from __future__ import annotations

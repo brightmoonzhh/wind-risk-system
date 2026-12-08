@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""核对：今天的结果 vs 10-08 标杆（whole15_fields）的 3D 场差异是否 == K3 记录的 9.4208。
+"""Verify: is the 3D field difference between today's result and the 10-08 benchmark (whole15_fields) == 9.4208 as recorded in K3?
 
-只读 npz，不碰任何产物。
+npz read-only; does not touch any artifact.
 """
 import numpy as np
 from pathlib import Path

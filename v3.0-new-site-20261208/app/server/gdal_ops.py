@@ -1,18 +1,20 @@
-"""栅格/矢量处理工具（依赖 QGIS 自带的 GDAL，无第三方依赖）。
+"""Raster/vector processing utilities (built on the GDAL bundled with QGIS, no third-party dependencies).
 
-职责
-----
-1. 准备计算域：从建筑矢量做凸包、裁边、**高度封顶**，输出 URock 能直接用的
-   建筑图层（GeoPackage / FlatGeobuf）。
-2. 把 URock 输出的 GeoTIFF 渲染成带地理范围的 PNG（供前端叠加）。
-3. 读取栅格统计与单点取值（供点选查询）。
+Responsibilities
+----------------
+1. Prepare the computational domain: build a convex hull from the building vectors, clip the
+   edges, **cap heights**, and output building layers URock can consume directly
+   (GeoPackage / FlatGeobuf).
+2. Render the GeoTIFF written by URock into a georeferenced PNG (for frontend overlay).
+3. Read raster statistics and single-point values (for click queries).
 
-设计取舍
---------
-* 只用 GDAL/OGR（+ numpy/PIL，QGIS 附带），**不引入 geopandas/shapely/rasterio**。
-  原因：现场部署最常见的失败是依赖冲突，而 URock 本身只在 QGIS 环境里跑，
-  索性把整条链路都锚定在 QGIS 自带的 GDAL 上。
-* 凸包用 OGR 的 `ConvexHull()`，不需要 shapely。
+Design trade-offs
+-----------------
+* Use only GDAL/OGR (+ numpy/PIL, shipped with QGIS), **no geopandas/shapely/rasterio**.
+  Reason: the most common field-deployment failure is dependency conflicts, and URock itself
+  only runs in a QGIS environment, so the whole pipeline is anchored on the GDAL bundled
+  with QGIS.
+* The convex hull uses OGR's `ConvexHull()`, no shapely needed.
 """
 
 from __future__ import annotations
@@ -24,13 +26,13 @@ from pathlib import Path
 
 from osgeo import gdal, ogr, osr
 try:
-    from .gdal_np import read_band          # 无 _gdal_array 兼容（S2）
+    from .gdal_np import read_band          # no _gdal_array compatibility (S2)
 except ImportError:
     from gdal_np import read_band
 
-try:                                    # 作为包导入（app.server / server）
+try:                                    # imported as a package (app.server / server)
     from . import config
-except ImportError:                     # 作为顶层模块导入（server 目录在 sys.path 上）
+except ImportError:                     # imported as a top-level module (server dir is on sys.path)
     import config                       # type: ignore
 
 gdal.UseExceptions()
@@ -38,12 +40,12 @@ ogr.UseExceptions()
 
 
 # ===========================================================================
-# 1. 计算域准备
+# 1. Domain preparation
 # ===========================================================================
 
 @dataclass
 class DomainInfo:
-    """计算域的元信息，落盘为 domain.json 供后续复用与前端使用。"""
+    """Metadata for the computational domain, written to domain.json for later reuse and for the frontend."""
 
     crs: str
     xmin: float
@@ -71,7 +73,7 @@ class DomainInfo:
 
     @property
     def bounds_wgs84(self) -> list[list[float]]:
-        """返回 [[south, west], [north, east]]，供 Leaflet 使用。"""
+        """Return [[south, west], [north, east]] for Leaflet."""
         src = osr.SpatialReference()
         src.ImportFromEPSG(int(self.crs.split(":")[1]))
         dst = osr.SpatialReference()
@@ -85,12 +87,12 @@ class DomainInfo:
 
 
 def _reset_datasource(path: Path) -> None:
-    """安全地清掉已存在的矢量数据源。
+    """Safely clear an existing vector data source.
 
-    OGR 的 ``DeleteDataSource`` 在某些情况下（文件被占用、驱动不支持删除）
-    会**静默失败或抛异常**。如果不检查就继续 ``CreateDataSource``，
-    会得到 ``"file system object ... already exists"`` —— 一个与真实原因
-    无关的误导性报错。这里显式删除并验证。
+    OGR's ``DeleteDataSource`` **silently fails or raises** in some cases (file in use,
+    driver does not support deletion). Continuing to ``CreateDataSource`` without checking
+    yields ``"file system object ... already exists"`` — a misleading error unrelated to
+    the real cause. Delete explicitly and verify here.
     """
     if not path.exists():
         return
@@ -121,13 +123,14 @@ def _open_vector(path: Path):
 
 
 def compute_hull(buildings: Path, crs_epsg: int = 4526) -> ogr.Geometry:
-    """计算所有建筑足迹的凸包（投影坐标系下）。
+    """Compute the convex hull of all building footprints (in a projected CRS).
 
-    实现方式：把所有几何的**顶点**收进一个 MultiPoint，再求凸包。
-    这样做比先 Union 再 ConvexHull 快几个数量级，而且绕开了一个坑：
-    不同来源的 Shapefile 会返回 Polygon 或 MultiPolygon 混合类型，
-    用 ``AddGeometry[Directly]`` 塞进统一类型的容器会抛
-    "Unsupported geometry type"。只取点就没有类型问题。
+    Approach: collect the **vertices** of every geometry into one MultiPoint, then take
+    the hull. This is orders of magnitude faster than Union followed by ConvexHull, and it
+    avoids a pitfall: Shapefiles from different sources return a mix of Polygon and
+    MultiPolygon types, and stuffing them into a uniform-type container via
+    ``AddGeometry[Directly]`` raises "Unsupported geometry type". Points alone have no type
+    problem.
     """
     ds, layer = _open_vector(buildings)
 
@@ -137,7 +140,7 @@ def compute_hull(buildings: Path, crs_epsg: int = 4526) -> ogr.Geometry:
         g = feat.GetGeometryRef()
         if g is None or g.IsEmpty():
             continue
-        # 统一升格成 MultiPolygon，便于用统一接口取顶点
+        # normalize to MultiPolygon so vertices can be read through one interface
         if ogr.GT_Flatten(g.GetGeometryType()) == ogr.wkbPolygon:
             gg = g.Clone()
         elif ogr.GT_Flatten(g.GetGeometryType()) == ogr.wkbMultiPolygon:
@@ -148,7 +151,7 @@ def compute_hull(buildings: Path, crs_epsg: int = 4526) -> ogr.Geometry:
             n_geom = gg.GetGeometryCount()
         except Exception:                                     # noqa: BLE001
             continue
-        if n_geom == 0:                       # 单环 Polygon
+        if n_geom == 0:                       # single-ring Polygon
             rings = [gg]
         else:
             rings = [gg.GetGeometryRef(i) for i in range(n_geom)]
@@ -186,17 +189,20 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
                    vertical_res: float = 2.0,
                    crs_epsg: int = 4526,
                    verbose: bool = True) -> DomainInfo:
-    """准备计算域：凸包 + 外扩 + 裁建筑 + 高度封顶，输出可直接喂给 URock 的图层。
+    """Prepare the computational domain: hull + padding + building clip + height cap, outputting
+    a layer that can be fed straight into URock.
 
-    为什么必须封顶高度
-    ------------------
-    URock 的垂直计算域 = 最高建筑高度 + 20 m（VERTICAL_EXTEND）。荔湾有
-    270 m 超高层（9 栋），不封顶就需要 (270+20)/2+1 = 146 个垂直层，
-    15 m 网格下 3D 单元数直接超限 2.8 倍。
+    Why heights must be capped
+    --------------------------
+    URock's vertical domain = tallest building height + 20 m (VERTICAL_EXTEND). Liwan has
+    9 super-tall towers of 270 m; without capping that needs (270+20)/2+1 = 146 vertical
+    layers, and with a 15 m grid the 3D cell count exceeds the limit 2.8 times over.
 
-    封顶到 100 m 后垂直层数降到 61，单元数 2300 万，落在 3000 万上限内。
-    代价：超过 100 m 的建筑其周边高层风环境被低估，但**人行高度（1.5 m）**
-    的尾流与下洗影响远小于高层区域，这是本项目的工程折中，必须写进报告。
+    Capping at 100 m drops the vertical layers to 61 and the cell count to 23 million,
+    inside the 30 million cap. Cost: the high-rise wind environment around buildings over
+    100 m is underestimated, but **pedestrian level (1.5 m)** wake and downwash effects are
+    far smaller than in the high-rise region — this is the project's engineering trade-off
+    and must be written into the report.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     domain_fgb = out_dir / "domain_buildings.fgb"
@@ -213,7 +219,7 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
     else:
         hull_padded = hull.Clone()
 
-    # --- 写出凸包（供前端画范围、供裁剪复用）---
+    # --- write out the convex hull (for frontend extent drawing, reused by clipping) ---
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(crs_epsg)
     srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
@@ -232,7 +238,7 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
     hlyr.CreateFeature(hfeat)
     hds = None
 
-    # --- 裁剪建筑并封顶高度 ---
+    # --- clip buildings and cap heights ---
     if verbose:
         print("[domain] 裁剪建筑并封顶高度 ...", flush=True)
     src_ds, src_layer = _open_vector(buildings)
@@ -243,11 +249,11 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
     if domain_fgb.exists():
         _reset_datasource(domain_fgb)
     dds = drv.CreateDataSource(str(domain_fgb))
-    # 用 wkbUnknown：Shapefile 读出来的几何可能是 Polygon 或 MultiPolygon
-    # 混合，写进固定为 Polygon 的图层会抛 "Mismatched geometry type"。
+    # use wkbUnknown: geometries read from a Shapefile may be Polygon or MultiPolygon
+    # mixed, and writing them into a layer fixed to Polygon raises "Mismatched geometry type".
     dlyr = dds.CreateLayer("buildings", srs, ogr.wkbUnknown)
-    dlyr.CreateField(ogr.FieldDefn("height", ogr.OFTReal))       # 封顶后的高度
-    dlyr.CreateField(ogr.FieldDefn("height_orig", ogr.OFTReal))  # 原始高度
+    dlyr.CreateField(ogr.FieldDefn("height", ogr.OFTReal))       # capped height
+    dlyr.CreateField(ogr.FieldDefn("height_orig", ogr.OFTReal))  # original height
 
     hull_geom = hull_padded
     n_total = n_domain = n_capped = n_invalid = 0
@@ -262,7 +268,7 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
         if not g.Intersects(hull_geom):
             continue
         if not g.IsValid():
-            # 无效几何会让 URock 的 H2GIS 运算出错，这里静默跳过并计数
+            # invalid geometries break URock's H2GIS operations; skip silently and count
             n_invalid += 1
             continue
 
@@ -290,26 +296,30 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
         print(f"[domain] ⚠️ 跳过 {n_invalid} 个无效几何（URock 的 H2GIS 无法处理）",
               flush=True)
 
-    # --- 规模核算（与 urock_call.estimate_grid 同一套公式）---
+    # --- sizing (same formulas as urock_call.estimate_grid) ---
     #
-    # ⚠️ 关键：URock 的平面网格数由**计算域的外包矩形**决定，而不是域面积。
-    #    荔湾建筑凸包是个斜向拉长的形状（约 13.3 km × 10.0 km 的 bbox，
-    #    但凸包本身只有 83 km²），所以按“面积开方当作正方形”会**严重低估**。
-    #    早期版本的 domain_sizing.py 就踩了这个坑（估 23M，实际 36M）。
+    # ⚠️ Key: URock's plan grid count is determined by the domain's **bounding box**, not by
+    #    the domain area. The Liwan building hull is a diagonally elongated shape (bbox about
+    #    13.3 km × 10.0 km, but the hull itself is only 83 km²), so treating sqrt(area) as a
+    #    square **severely underestimates** it. The early domain_sizing.py hit this pitfall
+    #    (estimated 23M, actual 36M).
     env = hull_padded.GetEnvelope()          # (minX, maxX, minY, maxY)
     width_m = env[1] - env[0]
     height_m = env[3] - env[2]
     n_cols = width_m / horizontal_res
     n_rows = height_m / horizontal_res
     plan_cells = n_cols * n_rows
-    # ★ 垂直层数按 URock 的**真实**规则估算（见 config.estimate_urock_shape 的
-    #   说明与证据）：nz = trunc((max(封顶, 尾流区顶高) + 20) / dz) + 1。
-    #   旧代码用 (封顶+20)/dz+1，漏掉了 Röckle 尾流区的高度，实测低估约 35%
-    #   （45 层 vs 实际 69 层），进而低估内存、在求解器阶段 OOM。
-    # 【2026-10-28】height_cap <= 0 表示"不封顶"（真实高度原样写入）。
-    #   但**域快照里的层数/单元数**仍按"默认请求封顶"（config.HEIGHT_CAP，现 150 m）算，
-    #   否则会把默认 15 m 的规模报成 270 m 的（124 层 vs 实际 72 层），前端"计算域"面板与
-    #   可行性判断都会失真。真实运行时按请求的 `--cap` 重算。
+    # ★ Vertical layer count estimated by URock's **real** rule (see the notes and evidence
+    #   in config.estimate_urock_shape): nz = trunc((max(cap, wake-zone top) + 20) / dz) + 1.
+    #   The old code used (cap+20)/dz+1, missing the Röckle wake-zone height, which measured
+    #   ~35% low (45 layers vs. 69 actual) and then underestimated memory, causing OOM in the
+    #   solver stage.
+    # 【2026-10-28】height_cap <= 0 means "no cap" (real heights written as-is).
+    #   But the **layer/cell counts in the domain snapshot** are still computed with the
+    #   "default requested cap" (config.HEIGHT_CAP, currently 150 m), otherwise the default
+    #   15 m sizing would be reported as the 270 m one (124 layers vs. 72 actual), and both
+    #   the frontend "domain" panel and the feasibility verdict would be distorted. Real runs
+    #   recompute with the requested `--cap`.
     cap_for_shape = height_cap if height_cap and height_cap > 0 else config.HEIGHT_CAP
     est = config.estimate_urock_shape(plan_cells,
                                       height_cap=cap_for_shape,
@@ -326,7 +336,7 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
         n_buildings_domain=n_domain,
         max_height_original=hmax_orig,
         max_height_capped=hmax_capped,
-        # 0 = 不封顶（域里保留真实高度）；前端据此把"封顶"当作每次请求的参数
+        # 0 = no cap (the domain keeps real heights); the frontend then treats the cap as a per-request parameter
         height_cap=height_cap if height_cap and height_cap > 0 else 0.0,
         n_capped=n_capped,
         domain_mode="hull",
@@ -335,8 +345,8 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
         vertical_layers=vertical_layers,
         plan_cells=plan_cells,
         total_3d_cells=total_cells,
-        # 口径与 urock_runner 的内存预检一致：峰值 + 1 GiB 余量。
-        # 注意这是**准备时刻**的快照；/api/domain 会用当前可用内存实时重算。
+        # same basis as urock_runner's memory precheck: peak + 1 GiB margin.
+        # Note this is a snapshot **at preparation time**; /api/domain recomputes live from current free memory.
         feasible=(config.available_ram_gb() >= est["peak_gib"] + 1.0),
     )
     domain_json.write_text(info.to_json(), encoding="utf-8")
@@ -362,7 +372,7 @@ def prepare_domain(buildings: Path, out_dir: Path, *,
 
 
 # ===========================================================================
-# 2. 栅格 → PNG 渲染
+# 2. Raster → PNG rendering
 # ===========================================================================
 
 def load_raster(path: Path):
@@ -396,26 +406,27 @@ def raster_bounds_wgs84(ds) -> list[list[float]]:
 
 
 def level_mask(gust, valid, levels: list[tuple], lv: int):
-    """返回第 ``lv`` 级的布尔掩膜（``gust`` 已是阵风风速，``valid`` 是有效掩膜）。
+    """Return the boolean mask for level ``lv`` (``gust`` is already gust wind speed, ``valid`` is the validity mask).
 
-    分档口径**唯一定义在这里**：``render_risk_png``（PNG 着色）与
-    ``export_cell_grid``（逐格数据 + 分级面积占比）都调它，
-    避免两处各写一遍后阈值/边界处理漂移（那就等于图面与占比自相矛盾）。
+    The leveling scheme is **defined only here**: both ``render_risk_png`` (PNG coloring) and
+    ``export_cell_grid`` (per-cell data + per-level area ratio) call it, so the thresholds and
+    boundary handling cannot drift between two copies (which would make the map and the ratios
+    contradict each other).
     """
     import numpy as np
 
     lo = dict((e[0], e[2]) for e in levels)[lv]
-    if lv == 1:                       # 最低级：低于第二级下限
+    if lv == 1:                       # lowest level: below the second level's lower bound
         return valid & (gust < levels[1][2])
-    if lv == len(levels):             # 最高级：不低于本级下限
+    if lv == len(levels):             # highest level: not below this level's lower bound
         return valid & (gust >= lo)
     return valid & (gust >= lo) & (gust < levels[lv][2])
 
 
 def level_area_ratio(gust, valid, levels: list[tuple]) -> dict:
-    """各级面积占比（按有效格数归一），键为等级名。
+    """Area ratio of each level (normalized by valid cell count), keyed by level name.
 
-    ``total`` 为 0 时全部返回 0.0（不要让调用方去处理除零）。
+    When ``total`` is 0 everything returns 0.0 (callers should not have to handle division by zero).
     """
     total = int(valid.sum())
     out = {}
@@ -428,10 +439,10 @@ def level_area_ratio(gust, valid, levels: list[tuple]) -> dict:
 def render_risk_png(tif_path: Path, png_path: Path,
                     levels: list[tuple], gust_factor: float = 1.5,
                     max_png_px: int = 2600) -> dict:
-    """把 URock 的水平风速栅格渲染为分级着色 PNG。
+    """Render URock's horizontal wind speed raster as a level-colored PNG.
 
-    分级作用在**阵风**上：``v_gust = HWS × gust_factor``。
-    输出 RGBA PNG，nodata 与建筑内部为全透明。
+    Leveling is applied to **gust** wind speed: ``v_gust = HWS × gust_factor``.
+    Output is RGBA PNG; nodata and building interiors are fully transparent.
     """
     import numpy as np
     from PIL import Image
@@ -441,12 +452,12 @@ def render_risk_png(tif_path: Path, png_path: Path,
 
     valid = np.isfinite(a)
     if nodata is not None:
-        # ⚠️ 必须先剔除 nodata 再乘阵风因子。
-        # URock 的 nodata 是 3.4e38（float32 极大值），乘 1.5 会溢出并触发
-        # "overflow encountered in multiply" 警告（结果虽被后续掩蔽，但噪声大）。
+        # ⚠️ nodata must be removed before multiplying by the gust factor.
+        # URock's nodata is 3.4e38 (float32 max); multiplying by 1.5 overflows and triggers
+        # "overflow encountered in multiply" warnings (the result is masked later anyway, but noisy).
         valid &= (a != nodata)
         a = np.where(valid, a, np.float32(0.0))
-    valid &= (a > 0)          # URock 建筑体内为 0，不应参与渲染
+    valid &= (a > 0)          # 0 inside URock building bodies; must not be rendered
 
     gust = a * np.float32(gust_factor)
 
@@ -459,7 +470,7 @@ def render_risk_png(tif_path: Path, png_path: Path,
 
     img = Image.fromarray(rgba, "RGBA")
 
-    # 降采样（保持长宽比），避免前端加载过大的图
+    # downsample (keep aspect ratio) so the frontend does not load an oversized image
     w, h = img.size
     if max(w, h) > max_png_px:
         scale = max_png_px / max(w, h)
@@ -480,14 +491,14 @@ def render_risk_png(tif_path: Path, png_path: Path,
         "png_size": list(img.size),
         "raster_size": [ds.RasterXSize, ds.RasterYSize],
     }
-    # 各等级像元占比（用原始分辨率算，更准确；口径与上面着色完全一致）
+    # pixel share per level (computed at full resolution, more accurate; same scheme as the coloring above)
     summary["level_ratio"] = level_area_ratio(gust, valid, levels)
     ds = None
     return summary
 
 
 def sample_raster(tif_path: Path, x: float, y: float) -> float | None:
-    """在栅格上按投影坐标取单点值。"""
+    """Sample a single value from the raster at projected coordinates."""
     ds = gdal.Open(str(tif_path))
     if ds is None:
         return None
@@ -511,9 +522,9 @@ def sample_raster(tif_path: Path, x: float, y: float) -> float | None:
 
 def build_overview_geojson(fgb_path: Path, tolerance_m: float = 25.0,
                            max_features: int = 3000) -> dict:
-    """把 URock 的矢量风场点转成精简 GeoJSON（供前端点选/悬浮查询）。
+    """Convert URock's vector wind field points into a compact GeoJSON (for frontend click/hover queries).
 
-    只在点数量可控时使用；否则依赖栅格点选。
+    Only used when the point count is manageable; otherwise rely on raster click queries.
     """
     ds, layer = _open_vector(fgb_path)
     feats = []
@@ -540,25 +551,27 @@ def build_overview_geojson(fgb_path: Path, tolerance_m: float = 25.0,
 
 
 # ===========================================================================
-# 3. 建筑掩膜与格子数据导出（供 3D 可视化）
+# 3. Building mask and cell data export (for 3D visualization)
 #
-# 为什么需要建筑掩膜
-# ------------------
-# 实测（见 app/tools/check_mask.py）：15 m 网格与建筑足迹本来就不可能对齐，
-# 有效像元中有 **10.9%（54,413 个）压在建筑占地上**。直接渲染成方块就会出现
-# "风场格子插在建筑里"的穿模效果。
+# Why a building mask is needed
+# -----------------------------
+# Measured (see app/tools/check_mask.py): a 15 m grid can never align with building footprints,
+# and **10.9% (54,413) of the valid pixels sit on building footprints**. Rendering them
+# directly as blocks makes the wind-field cells poke through buildings.
 #
-# 解决办法：把建筑足迹在栅格分辨率上栅格化，凡是与建筑相交的格子
-# **不给数值**（前端悬停也不显示），建筑 3D 模型自然占据那些位置。
-# 这才是"不穿模"的正确做法 —— 不是调渲染顺序，而是承认建筑占地上
-# 本来就不存在"行人高度风速"这个物理量。
+# Fix: rasterize the building footprints at the raster resolution and **give no value** to any
+# cell intersecting a building (hover in the frontend shows nothing there either), so the 3D
+# building models naturally occupy those positions. That is the correct way to avoid
+# clipping —— not by fiddling with render order, but by admitting that "pedestrian-level wind
+# speed" simply does not exist over building footprints.
 # ===========================================================================
 
-# 格子数据的格式版本。结构或字段有变化时必须 +1，让旧缓存自动失效。
-#   1 → 初版（Float32 网格 + 统计）
-#   2 → 加入逐行/逐列 GCJ-02 偏移表（供高德底图对齐）
-#   3 → 分离 n_cells_building_masked（被压掉的穿模格子数）
-GRID_FORMAT_VERSION = 15     # 15：外扩默认 3→5 格（2026-11-05）
+# Format version of the cell data. Must be +1 whenever the structure or fields change, so old
+# caches invalidate automatically.
+#   1 → initial version (Float32 grid + stats)
+#   2 → added per-row/per-column GCJ-02 offset tables (for AMap basemap alignment)
+#   3 → split out n_cells_building_masked (clipped-through cells that were suppressed)
+GRID_FORMAT_VERSION = 15     # 15: default buffer 3→5 cells (2026-11-05)
 
 
 def _dilate_once(m):
@@ -577,24 +590,26 @@ def _grow(mask, n: int):
 
 
 def dilate_mask(mask, cells: float):
-    """把布尔掩膜向外膨胀 N 个格子（8 邻域）。"""
+    """Dilate a boolean mask outward by N cells (8-neighborhood)."""
     return _grow(mask, max(0, int(round(float(cells)))))
 
 
 def _shrink(mask, n: int):
-    """腐蚀 = 对补集膨胀再取反（8 邻域，边界按外部处理）。"""
+    """Erosion = dilate the complement and invert (8-neighborhood, outside treated as background)."""
     return ~_grow(~mask, int(n))
 
 def envelope_mask(mask, close_m: float, buffer_cells: float, cell_m: float):
-    """建筑整体外轮廓掩膜：闭运算（按米）填内部空隙 + 外扩 N 格。
+    """Overall building outline mask: closing (in meters) fills internal gaps + dilate by N cells.
 
-    为什么不用矢量并集（2026-11-05 实测）：建筑是 1.8 万个互不相连的多边形，
-    UnionCascaded 后仍有 1.7 万个部件，Buffer 要 2 分钟以上，不可用。
+    Why not a vector union (measured 2026-11-05): the buildings are 18k mutually disconnected
+    polygons, and after UnionCascaded there are still 17k parts; Buffer takes over 2 minutes,
+    so it is unusable.
 
-    闭运算 = 先膨胀 R 格再腐蚀 R 格：
-      · 宽度 < 2R 的内部空隙被填平（街道/院子/操场/水面）；
-      · 外轮廓回到建筑真实边界，不会像凸包那样在角上多出大片空白。
-    R 由 `close_m / cell_m` 换算，保证不同网格下填掉的**实际宽度**一致。
+    Closing = dilate R cells then erode R cells:
+      · internal gaps narrower than 2R are filled in (streets/courtyards/playgrounds/water);
+      · the outline returns to the real building boundary, with no large blank patches at the
+        corners as a convex hull would produce.
+    R is derived from `close_m / cell_m`, so the **actual width** filled stays the same across grids.
     """
     import numpy as np
     r = int(round(max(0.0, float(close_m)) / max(1e-6, float(cell_m))))
@@ -608,10 +623,10 @@ def envelope_mask(mask, close_m: float, buffer_cells: float, cell_m: float):
 
 
 def build_building_mask(raster_path: Path, buildings_path: Path):
-    """在与 URock 结果栅格**完全对齐**的网格上栅格化建筑足迹。
+    """Rasterize building footprints onto a grid **perfectly aligned** with the URock result raster.
 
-    返回 bool 数组，True 表示该格子与建筑相交。
-    用 ALL_TOUCHED=TRUE：只要压到一点就算，与"视觉上是否被建筑遮挡"一致。
+    Returns a bool array; True means the cell intersects a building.
+    Uses ALL_TOUCHED=TRUE: any overlap counts, matching "is it visually hidden by a building".
     """
     import numpy as np
 
@@ -646,29 +661,30 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
                      fill_gaps: bool = True,
                      clip_buffer_cells: float | None = None,
                      clip_close_m: float | None = None) -> dict:
-    """把 URock 结果栅格导出为「逐格子」二进制数据，供前端 3D 渲染。
+    """Export the URock result raster as \"per-cell\" binary data for frontend 3D rendering.
 
-    产物
-    ----
-    ``<out_prefix>.grd``       : Float32 小端二进制，行优先（北→南），
-                                 每格一个值；NaN 表示无数据（建筑/域外）
-    ``<out_prefix>.grd.json``  : 元信息（尺寸、原点、格宽、值域、统计、范围）
+    Outputs
+    -------
+    ``<out_prefix>.grd``       : Float32 little-endian binary, row-major (north→south),
+                                 one value per cell; NaN means no data (building / outside domain)
+    ``<out_prefix>.grd.json``  : metadata (size, origin, cell width, value range, stats, extent)
 
-    设计要点
-    --------
-    * **用二进制而不是 JSON**：578k 个格子写 JSON 会有 10 MB+，二进制只有 2.3 MB。
-    * **建筑占地置 NaN**：解决穿模（见上方注释）。
-    * **补空隙只补 0 值点**：实测建筑外的无数据像元里，727 个是 nodata（域外，
-      不该补），只有 98 个是 0 值（URock 未解算的零星点，补掉更干净）。
-    * 坐标范围用 WGS84 输出，前端拿去做 GCJ-02 转换。
+    Design notes
+    ------------
+    * **Binary instead of JSON**: 578k cells as JSON would be 10 MB+, binary is only 2.3 MB.
+    * **NaN over building footprints**: fixes clipping-through (see the comment above).
+    * **Gap filling only fills 0-value points**: measured, of the no-data pixels outside
+      buildings, 727 are nodata (outside the domain, must not be filled) and only 98 are
+      0 values (stray points URock did not solve; filling them is cleaner).
+    * Coordinate extent is output as WGS84; the frontend does the GCJ-02 conversion.
     """
     import numpy as np
 
     if clip_buffer_cells is None:
         try:
-            from . import config as _cfg           # 包内导入
+            from . import config as _cfg           # in-package import
         except ImportError:
-            import config as _cfg                  # 同目录直跑
+            import config as _cfg                  # run directly from the same directory
         clip_buffer_cells = float(getattr(_cfg, "MASK_BUFFER_CELLS", 3))
         clip_close_m = float(getattr(_cfg, "MASK_CLOSE_M", 300.0))
 
@@ -683,19 +699,19 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
     wkt = ds.GetProjection()
     ds = None
 
-    # --- 有效性掩膜 ---
+    # --- validity mask ---
     valid = np.isfinite(arr)
     if nodata is not None:
         valid &= (arr != nodata)
-    # URock 建筑体内为 0，先单独记下来，便于区分"0 值空隙"与"真 nodata"
+    # 0 inside URock building bodies; record these first to distinguish "0-value gaps" from "real nodata"
     zeros = valid & (arr == 0)
     valid = valid & (arr > 0)
 
-    # --- 建筑掩膜：把这些格子显式置为无效 ---
+    # --- building mask: explicitly invalidate these cells ---
     mask = build_building_mask(hws_tif, buildings_path)
     n_on_building_valid = int((mask & valid).sum())
 
-    # --- 补空隙：只补建筑外的 0 值点（最近邻） ---
+    # --- gap filling: only 0-value points outside buildings (nearest neighbor) ---
     filled = 0
     if fill_gaps:
         gap = (~mask) & zeros
@@ -703,12 +719,12 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
             filled = _fill_nearest(arr, valid, gap)
             valid = valid | gap
 
-    # 最终：建筑占地无条件置无效（放在补空隙之后，确保不被补上）
+    # finally: building footprints are unconditionally invalidated (after gap filling, so they cannot be filled)
     valid = valid & (~mask)
 
     out = np.where(valid, arr, np.nan).astype("float32")
 
-    # --- 【2026-11-05】掩膜：只保留"建筑足迹外扩 N 格"内的格子 ---
+    # --- 【2026-11-05】mask: keep only cells within "building footprints dilated by N cells" ---
     clip_info = {"applied": False, "mode": "buildings"}
     try:
         keep = envelope_mask(mask, clip_close_m, clip_buffer_cells, float(gt[1]))
@@ -726,29 +742,31 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
     except Exception as exc:                                  # noqa: BLE001
         print(f"[grid] 建筑掩膜失败，按不裁剪处理：{exc}", flush=True)
 
-    # ⚠️ 统计时排除 0 值格：0 表示"建筑内/URock 未解算"，不是真实的静风。
-    #    若不排除，hws_min 会显示 0.00，让人误以为存在无风区。
+    # ⚠️ exclude 0-value cells from statistics: 0 means "inside a building / not solved by URock", not real calm air.
+    #    Without this, hws_min would show 0.00 and suggest there are windless areas.
     stat_ok = valid & (arr > 0)
 
-    # --- 写二进制 ---
+    # --- write binary ---
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
     grd = out_prefix.with_suffix(".grd")
     out.tofile(str(grd))
 
-    # --- 坐标范围（WGS84）---
+    # --- coordinate extent (WGS84) ---
     #
-    # ⚠️ 2026-10-28 修：**必须用 4 个角点**，不能只转 2 个角。
+    # ⚠️ fixed 2026-10-28: **all 4 corners must be used**; converting only 2 corners is wrong.
     #
-    # 栅格是在 EPSG:4526（3° 高斯克吕格）里轴对齐的；荔湾离中央经线 114°
-    # 约 0.83°，**子午线收敛角** γ ≈ 0.83°×sin(23.1°) ≈ **0.33°**。
-    # 也就是说：投影里的"正北"和 WGS84 的"正北"差 0.33°，10 km 宽的栅格
-    # 两端会错开 ~57 m —— 用户实测"风场要平移几十米并顺时针转一点才和建筑对齐"
-    # 就是这个原因（6 m 档、放大到街区级时非常明显）。
+    # The raster is axis-aligned in EPSG:4526 (3° Gauss-Krüger); Liwan is about 0.83° from the
+    # 114° central meridian, so the **meridian convergence** γ ≈ 0.83°×sin(23.1°) ≈ **0.33°**.
+    # That means projected "true north" differs from WGS84 "true north" by 0.33°, and across a
+    # 10 km wide raster the two ends are off by ~57 m — which is exactly why users measured that
+    # "the wind field has to be shifted tens of meters and rotated slightly clockwise to line up
+    # with the buildings" (very obvious at the 6 m setting, zoomed to block level).
     #
-    # 旧代码只转 (min x, min y) 与 (max x, max y) 两个角，再取 min/max：
-    # 得到的是一个**混合了不同角点**的假原点，而且丢掉了旋转。
-    # 现在把 4 个角都转出来、按 min/max 给兼容字段，同时把 4 角写进
-    # `corners`，前端用**双线性**把 (行,列) 映射到经纬度（对仿射格网是精确的）。
+    # The old code converted only (min x, min y) and (max x, max y) corners, then took min/max:
+    # that is a fake origin **mixing different corners**, and it also drops the rotation.
+    # Now all 4 corners are converted, min/max are kept for the compatibility fields, and the 4
+    # corners are written into `corners`; the frontend uses **bilinear** interpolation to map
+    # (row, col) to lon/lat (exact for an affine grid).
     src_srs = osr.SpatialReference()
     src_srs.ImportFromWkt(wkt)
     dst_srs = osr.SpatialReference()
@@ -758,7 +776,7 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
     ct = osr.CoordinateTransformation(src_srs, dst_srs)
 
     x0, x1 = gt[0], gt[0] + nx * gt[1]
-    y0, y1 = gt[3], gt[3] + ny * gt[5]      # gt[5] < 0 ⇒ y1 是南边
+    y0, y1 = gt[3], gt[3] + ny * gt[5]      # gt[5] < 0 ⇒ y1 is the south edge
 
     def _corner(x, y):
         lon, lat, _ = ct.TransformPoint(x, y)
@@ -771,9 +789,9 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
     lons = [nw[0], ne[0], se[0], sw[0]]
     lats = [nw[1], ne[1], se[1], sw[1]]
 
-    # 4 角双线性仍有 ~4 m 残差（GK→经纬度在 13 km 跨距上有轻微弯曲）。
-    # 再给一张 5×5 的**控制点网格**，前端分段双线性 → 残差降到亚米级。
-    # 17×17：分段双线性把"投影→经纬度→GCJ"这条链压到**毫米级**（实测最大 77 mm@9×9 → 见验证）
+    # 4-corner bilinear still leaves a ~4 m residual (the GK→lon/lat curve over a 13 km span).
+    # So also provide a 5×5 **control-point grid**; piecewise bilinear in the frontend → sub-meter residual.
+    # 17×17: piecewise bilinear squeezes the "projection→lon/lat→GCJ" chain down to **millimeter level** (measured max 77 mm@9×9 → see validation)
     CTRL_N = 65
     ctrl = []
     for vj in range(CTRL_N):
@@ -782,69 +800,70 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
             xx = x0 + (x1 - x0) * ui / (CTRL_N - 1)
             ctrl.append(_corner(xx, yy))
 
-    # ★ 同一批控制点的**最终 GCJ-02 坐标**：前端直接把 (i,j) 映射到 GCJ，
-    #   不再做"先 WGS84 再查表加偏移"，彻底消掉表近似误差（实测曾达 8.3 m）。
+    # ★ **final GCJ-02 coordinates** of the same control points: the frontend maps (i,j) to GCJ
+    #   directly instead of "WGS84 first, then table lookup for the offset", eliminating the
+    #   table approximation error entirely (measured up to 8.3 m).
     ctrl_gcj = []
     for p in ctrl:
         glon, glat = _wgs84_to_gcj02(p[0], p[1])
         ctrl_gcj.append([round(glon, 9), round(glat, 9)])
 
-    # 旧版口径（**只用于回退对照**）：只转 2 个角，各自取 min/max。
-    # 这正是 §11.12 修掉的那个"混用角点"的原点 —— 保留一份以便随时回退对比。
-    lon0, lat0, _ = ct.TransformPoint(x0, y1)      # 西南角
-    lon1, lat1, _ = ct.TransformPoint(x1, y0)      # 东北角
+    # Legacy basis (**only for fallback comparison**): convert only 2 corners, take min/max of each.
+    # This is exactly the "mixed corners" origin that §11.12 fixed — kept so it can be compared at any time.
+    lon0, lat0, _ = ct.TransformPoint(x0, y1)      # southwest corner
+    lon1, lat1, _ = ct.TransformPoint(x1, y0)      # northeast corner
 
     gust = out * float(gust_factor)
     finite = np.isfinite(gust) & stat_ok
     gv = gust[finite]
     hv = out[finite]
 
-    # --- GCJ-02 偏移修正（供高德底图对齐）---
+    # --- GCJ-02 offset correction (for AMap basemap alignment) ---
     #
-    # ⚠️ 实测（app/tools/check_gcj.py）：荔湾的 WGS84→GCJ-02 偏移约 **622 m**
-    #   （东 +546 m，北 −298 m），而不是很多人以为的"几十米"。不修正会错开
-    #   半个街区以上。
+    # ⚠️ Measured (app/tools/check_gcj.py): Liwan's WGS84→GCJ-02 offset is about **622 m**
+    #   (east +546 m, north −298 m), not the "tens of meters" many people assume. Without the
+    #   correction it is off by more than half a block.
     #
-    # 而且偏移量在计算域内还有 **16 m 的梯度变化**（超过一个 15 m 格子），
-    # 所以不能简单地把整个图层平移一个固定值。
+    # The offset also varies by **up to 16 m across the domain** (more than one 15 m cell), so
+    # the whole layer cannot simply be shifted by a constant.
     #
-    # 做法：后端预先算好
-    #   · gcj_dlon[i]  = 第 i 列（经度）的 GCJ-02 经度偏移
-    #   · gcj_dlat[j]  = 第 j 行（纬度）的 GCJ-02 纬度偏移
-    # 前端把格子铺在 (lon + gcj_dlon[i], lat + gcj_dlat[j]) 即可。
-    # 这个「行列分离」近似利用了偏移量的可分离性，残差远小于 1 m。
+    # Approach: the backend precomputes
+    #   · gcj_dlon[i]  = GCJ-02 longitude offset of column i
+    #   · gcj_dlat[j]  = GCJ-02 latitude offset of row j
+    # The frontend then places each cell at (lon + gcj_dlon[i], lat + gcj_dlat[j]).
+    # This "row/column separation" exploits the near-separability of the offset; residual is far below 1 m.
     gcj_dlon, gcj_dlat = _gcj_offset_tables(gt, nx, ny, ct)
 
     meta = {
-        # ⚠️ 格式版本号：前端与缓存失效都依赖它。
-        #    只要格子数据的结构或字段有变（例如新增 GCJ 偏移表、
-        #    新增统计字段），就必须把这个号 +1，否则会读到旧缓存。
+        # ⚠️ Format version number: both the frontend and cache invalidation depend on it.
+        #    Any structural or field change to the cell data (e.g. new GCJ offset tables,
+        #    new statistics fields) must +1 this number, otherwise stale caches are read.
         "grid_format_version": GRID_FORMAT_VERSION,
         "clip": clip_info,
         "format": "float32-le-rowmajor",
         "width": nx,
         "height": ny,
         "cell_size_m": float(gt[1]),
-        # 栅格左上角（西北角）的 WGS84 坐标，前端按行优先铺格子
+        # WGS84 coordinate of the raster's top-left (northwest) corner; the frontend lays out cells row-major
         "north": max(lats),
         "west": min(lons),
         "south": min(lats),
         "east": max(lons),
-        # ★ 4 个角点的 WGS84 坐标（见上面的收敛角说明）。
-        #   前端必须用**双线性**把 (i,j) 映射到经纬度，否则整片风场会
-        #   相对建筑平移几十米、并缺少 0.33° 的旋转。
+        # ★ WGS84 coordinates of the 4 corners (see the convergence-angle note above).
+        #   The frontend must use **bilinear** interpolation to map (i,j) to lon/lat, otherwise
+        #   the whole wind field shifts tens of meters relative to the buildings and loses the 0.33° rotation.
         "corners": {"nw": nw, "ne": ne, "se": se, "sw": sw},
-        # ★ 回退开关用：旧版"只转 2 个角再取 min/max"的原点（与 §11.12 之前完全一致）
+        # ★ For the fallback switch: legacy origin from "convert only 2 corners then take min/max" (identical to before §11.12)
         "legacy": {"west": float(min(lon0, lon1)), "north": float(max(lat0, lat1)),
                    "south": float(min(lat0, lat1)), "east": float(max(lon0, lon1))},
-        # 5×5 控制点（行优先：北→南、西→东），前端分段双线性用
+        # 5×5 control points (row-major: north→south, west→east), used by the frontend for piecewise bilinear
         "ctrl": {"n": CTRL_N, "lonlat": ctrl},
-        # ★ 控制点的 GCJ-02 坐标（行优先）。前端若有这个，就直接用它 → 0 偏差
+        # ★ GCJ-02 coordinates of the control points (row-major). If the frontend has this, it uses it directly → 0 offset
         "ctrl_gcj": {"n": CTRL_N, "lonlat": ctrl_gcj},
         "crs": "EPSG:4326",
         "gust_factor": float(gust_factor),
-        "nodata": None,          # 用 NaN 表示
-        # 逐列/逐行的 GCJ-02 偏移（度），前端用于与高德底图对齐
+        "nodata": None,          # represented as NaN
+        # per-column/per-row GCJ-02 offsets (degrees), used by the frontend to align with the AMap basemap
         "gcj_dlon": gcj_dlon,
         "gcj_dlat": gcj_dlat,
         "stats": {
@@ -852,17 +871,17 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
             "n_cells_valid": int(valid.sum()),
             "n_cells_building": int(mask.sum()),
             "n_cells_filled": int(filled),
-            # 命名统一为 n_cells_*，避免与 n_cells_building 混淆
+            # names unified as n_cells_* to avoid confusion with n_cells_building
             "n_cells_building_masked": n_on_building_valid,
             "hws_min": float(hv.min()) if hv.size else None,
             "hws_max": float(hv.max()) if hv.size else None,
             "hws_mean": float(hv.mean()) if hv.size else None,
             "gust_max": float(gv.max()) if gv.size else None,
             "gust_mean": float(gv.mean()) if gv.size else None,
-            # ⚠️ 必须放在 stats 里、且与 render_risk_png 同口径。
-            #    历史事故（2026-09-28 定位）：前端 /meta 先渲染出占比，
-            #    随后 /gridmeta 覆盖统计时这里没有 level_ratio，
-            #    导致左下角「分级面积占比 / 高风险面积占比」恒显示 0.0%。
+            # ⚠️ Must live inside stats and use the same scheme as render_risk_png.
+            #    Past incident (diagnosed 2026-09-28): the frontend /meta rendered the ratios
+            #    first, then /gridmeta overwrote the stats without level_ratio here, so the
+            #    bottom-left "level area ratio / high-risk area ratio" always showed 0.0%.
             "level_ratio": level_area_ratio(gust, valid, config.RISK_LEVELS),
         },
         "bytes": int(out.nbytes),
@@ -875,22 +894,24 @@ def export_cell_grid(hws_tif: Path, buildings_path: Path, out_prefix: Path,
 
 def export_cell_png(out_prefix: Path, meta: dict, levels: list,
                     gust_factor: float) -> dict:
-    """把格子数据渲染成 PNG —— **一个格子一个像素，带真实颜色**。
+    """Render cell data to a PNG — **one pixel per cell, with true colors**.
 
-    踩过的坑（务必保留这段注释）
-    ----------------------------
-    第一版用 ``convert("P", palette=ADAPTIVE)`` 做调色板压缩，结果浏览器里
-    整张图**显示成黑白色**：自适应调色板的索引 0 被登记为透明，而"低风速"
-    那一档恰好也被映射到低索引，导致颜色错乱。
+    Pitfall hit before (keep this comment)
+    --------------------------------------
+    The first version used ``convert("P", palette=ADAPTIVE)`` for palette compression, and in
+    the browser the whole image **showed up black and white**: index 0 of the adaptive palette
+    was registered as transparent, and the "low wind speed" band happened to map to a low
+    index too, scrambling the colors.
 
-    现在改成**直接写 RGBA**，完全不做调色板化。代价是文件更大
-    （实测 445k 像素约 200 KB），但颜色一定正确。**正确性优先于体积。**
+    It now writes **RGBA directly**, with no palette conversion at all. The cost is a bigger
+    file (measured ~200 KB for 445k pixels), but the colors are guaranteed correct.
+    **Correctness over size.**
 
-    PNG 内容
-    --------
-    · 每个像素 = 一个 15 m 格子
-    · 颜色 = 该格阵风风速所属等级（与前端图例完全一致）
-    · 无数据（建筑占地 / 域外）→ 完全透明，露出底图与建筑
+    PNG contents
+    ------------
+    · each pixel = one 15 m cell
+    · color = level of that cell's gust wind speed (identical to the frontend legend)
+    · no data (building footprint / outside domain) → fully transparent, revealing the basemap and buildings
     """
     import numpy as np
     from PIL import Image
@@ -909,8 +930,8 @@ def export_cell_png(out_prefix: Path, meta: dict, levels: list,
     gust = arr * float(gust_factor)
     valid = np.isfinite(arr) & (arr > 0)
 
-    rgba = np.zeros((H, W, 4), dtype="uint8")     # 默认全透明
-    lv_sorted = sorted(levels, key=lambda x: x[2])   # 按 min_gust 升序
+    rgba = np.zeros((H, W, 4), dtype="uint8")     # fully transparent by default
+    lv_sorted = sorted(levels, key=lambda x: x[2])   # ascending by min_gust
     n_steps = len(lv_sorted)
     per_level = {}
     for idx, (_lv, name, lo, color) in enumerate(lv_sorted):
@@ -944,9 +965,9 @@ def export_cell_png(out_prefix: Path, meta: dict, levels: list,
 
 
 def _wgs84_to_gcj02(lon: float, lat: float) -> tuple[float, float]:
-    """WGS84 → GCJ-02（火星坐标）。纯 Python 实现，与 app/web/gcj.js 一致。
+    """WGS84 → GCJ-02 (Mars coordinates). Pure Python, consistent with app/web/gcj.js.
 
-    中国境外不偏移。
+    No offset outside China.
     """
     if not (73.66 < lon < 135.05 and 3.86 < lat < 53.55):
         return lon, lat
@@ -986,21 +1007,22 @@ def _wgs84_to_gcj02(lon: float, lat: float) -> tuple[float, float]:
 
 
 def _gcj_offset_tables(gt, nx: int, ny: int, ct) -> tuple[list, list]:
-    """生成逐列经度偏移与逐行纬度偏移（单位：度）。
+    """Generate per-column longitude offsets and per-row latitude offsets (unit: degrees).
 
-    利用 GCJ-02 偏移量在局部区域内近似可分离（只依赖经度或只依赖纬度）的
-    特性，把二维查表降成一维两个数组，既省空间又便于前端直接用。
-    在本项目 10 km × 13 km 的域内，这个近似的残差远小于 1 m。
+    Exploits the fact that the GCJ-02 offset is approximately separable within a local area
+    (depends only on longitude or only on latitude), reducing a 2D lookup to two 1D arrays:
+    less space and easier for the frontend to use directly.
+    Within this project's 10 km × 13 km domain the residual of this approximation is far below 1 m.
     """
     src_srs = osr.SpatialReference()
     dst_srs = osr.SpatialReference()
     dst_srs.ImportFromEPSG(4326)
-    # 复用一个独立的转换器（调用方的 ct 已经被用过，这里新建避免状态干扰）
+    # reuse a separate transformer (the caller's ct has already been used; create a new one to avoid state interference)
     src_wkt = None
     dlon = [0.0] * nx
     dlat = [0.0] * ny
 
-    # 逐列：取该列中心、域中间的纬度做代表
+    # per column: use the column center at the domain's middle latitude as representative
     mid_row = ny // 2
     for i in range(nx):
         x, y = gdal.ApplyGeoTransform(gt, i + 0.5, mid_row + 0.5)
@@ -1008,7 +1030,7 @@ def _gcj_offset_tables(gt, nx: int, ny: int, ct) -> tuple[list, list]:
         glon, glat = _wgs84_to_gcj02(lon, lat)
         dlon[i] = glon - lon
 
-    # 逐行：取该行中心、域中间的经度做代表
+    # per row: use the row center at the domain's middle longitude as representative
     mid_col = nx // 2
     for j in range(ny):
         x, y = gdal.ApplyGeoTransform(gt, mid_col + 0.5, j + 0.5)
@@ -1020,10 +1042,11 @@ def _gcj_offset_tables(gt, nx: int, ny: int, ct) -> tuple[list, list]:
 
 
 def _fill_nearest(arr, valid, gap) -> int:
-    """对 gap 中的位置做最近邻填充（就地修改 arr）。返回填充数量。
+    """Nearest-neighbor fill for the positions in gap (modifies arr in place). Returns the number filled.
 
-    用「多轮膨胀」实现：每轮把已填充值向四邻扩散一格，直到没有新格子。
-    对零散小空隙足够快；实测荔湾只有 98 个点需要补。
+    Implemented as "repeated dilation": each round spreads already-filled values one cell to the
+    4 neighbors, until no new cells appear. Fast enough for scattered small gaps; measured, Liwan
+    only has 98 points needing fill.
     """
     import numpy as np
 
@@ -1038,7 +1061,7 @@ def _fill_nearest(arr, valid, gap) -> int:
         nbr[:, :-1] |= known[:, 1:]
         take = todo & nbr
         if not take.any():
-            break                       # 剩下的与已知区域不连通，放弃
+            break                       # the rest are disconnected from known area; give up
         iy, ix = np.where(take)
         for y, x in zip(iy, ix):
             vals = []
@@ -1056,32 +1079,33 @@ def _fill_nearest(arr, valid, gap) -> int:
 
 
 # ===========================================================================
-# 4. 建筑 3D 模型导出
+# 4. Building 3D model export
 # ===========================================================================
 
 def export_buildings_3d(buildings_path: Path, out_prefix: Path,
                         height_field: str = "height",
                         max_features: int = 60000,
                         simplify_tol_m: float = 1.5) -> dict:
-    """把建筑矢量导出为前端可直接渲染的 3D 体块数据。
+    """Export the building vectors as 3D block data the frontend can render directly.
 
-    产物
-    ----
+    Outputs
+    -------
     ``<out_prefix>.bld.json`` : {meta, buildings:[{h, ring:[[lon,lat],...]}]}
 
-    设计要点
-    --------
-    * 坐标输出为 **WGS84（EPSG:4326）**，与风场栅格、计算域同一基准。
-      ⚠️ 这里**不是、也不能是** GCJ-02。本函数曾长期把载荷标成 "GCJ-02"，
-      实测证明那是错的：用 OSM（真 WGS84）做 289 个候选位移的吻合率扫描，
-      最优位移正好是 **(0,0)**（吻合率 39.8%）；若按"数据是 GCJ"去减偏移，
-      吻合率只剩 10.5%。所以数据就是 WGS84。
-      用高德底图时所需的 WGS84→GCJ 换算**由前端做**（app/web/gcj.js
-      配合后端下发的逐行/逐列偏移表，见下方 export_cell_grid），
-      绝不要在后端这里提前转 —— 否则前端再转一次就会整体错 540 m。
-    * 顶点做轻度简化，减少传输量（15 m 网格下 1.5 m 的偏差看不出来）。
-    * 只保留外环：URock 假定平屋顶，内院对 3D 体块外观影响很小。
-    * 超过 max_features 时按面积保留最大的若干个。
+    Design notes
+    ------------
+    * Coordinates are output as **WGS84 (EPSG:4326)**, the same datum as the wind raster and the domain.
+      ⚠️ This is **not, and must not be,** GCJ-02. This function long labeled its payload
+      "GCJ-02" and measurement proved that wrong: scanning 289 candidate shifts against OSM
+      (true WGS84) gave the best match at exactly **(0,0)** (39.8% match rate); subtracting an
+      offset on the assumption that the data was GCJ dropped the match rate to 10.5%. So the
+      data is WGS84. The WGS84→GCJ conversion needed with an AMap basemap **is done by the
+      frontend** (app/web/gcj.js together with the per-row/per-column offset tables sent by the
+      backend, see export_cell_grid below); never convert early in the backend here — otherwise
+      the frontend converts again and the result is off by 540 m overall.
+    * Vertices are lightly simplified to cut transfer size (a 1.5 m deviation is invisible on a 15 m grid).
+    * Only outer rings are kept: URock assumes flat roofs, and inner courtyards barely affect the 3D block appearance.
+    * Above max_features, keep the largest ones by area.
     """
     ds, layer = _open_vector(buildings_path)
     srs = layer.GetSpatialRef()
@@ -1113,7 +1137,7 @@ def export_buildings_3d(buildings_path: Path, out_prefix: Path,
             except Exception:                                 # noqa: BLE001
                 gg = g
         area = gg.GetArea()
-        # 取外环顶点
+        # take outer-ring vertices
         flat = ogr.GT_Flatten(gg.GetGeometryType())
         polys = ([gg] if flat == ogr.wkbPolygon
                  else [gg.GetGeometryRef(i) for i in range(gg.GetGeometryCount())])
@@ -1130,7 +1154,7 @@ def export_buildings_3d(buildings_path: Path, out_prefix: Path,
                 ring.append([round(lon, 7), round(lat, 7)])
             if len(ring) < 3:
                 continue
-            # GeoJSON 要求闭合环
+            # GeoJSON requires closed rings
             if ring[0] != ring[-1]:
                 ring.append(ring[0])
             items.append({"h": round(h, 1), "a": area, "ring": ring})
@@ -1148,8 +1172,8 @@ def export_buildings_3d(buildings_path: Path, out_prefix: Path,
         it.pop("a", None)
 
     payload = {
-        # WGS84，与风场栅格同基准。**不是 GCJ-02** —— 见函数说明：
-        # 高德底图所需的 GCJ-02 换算由前端做，后端提前转会错 540 m。
+        # WGS84, same datum as the wind raster. **Not GCJ-02** — see the function docstring:
+        # the GCJ-02 conversion needed for the AMap basemap is done by the frontend; converting early in the backend is off by 540 m.
         "crs": "EPSG:4326",
         "height_field": height_field,
         "n_total": n_total,

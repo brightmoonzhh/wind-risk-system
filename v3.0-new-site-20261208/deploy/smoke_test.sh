@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 冒烟测试：会话 → 登录 → 健康检查 → 计算域 → 估算 →（可选）提交 20 m 算例
+# Smoke test: session → login → health check → compute domain → estimate → (optional) submit a 20 m case
 #
 #   bash smoke_test.sh [--port 8080] [--host localhost] [--py /path/venv/bin/python] \
-#                      [--user 账号 --password 口令] [--submit]
+#                      [--user <account> --password <password>] [--submit]
 #
-# 说明：2026-11-25 起所有 /api/* 都要登录令牌（除 session/login/logout），
-#       所以本脚本先用 /api/session + /api/login 拿令牌，再带 Authorization。
-#       优先用 python（urllib）探测，没有 python 才退回 curl。
+# Note: since 2026-11-25 every /api/* requires a login token (except session/login/logout),
+#       so this script first gets a token via /api/session + /api/login, then sends Authorization.
+#       Prefer probing with python (urllib); fall back to curl only when python is absent.
 set -uo pipefail
 PORT=${PORT:-8080}
 HOSTHDR=${HOSTHDR:-localhost}
@@ -101,7 +101,7 @@ PY
   exit $?
 fi
 
-# ---- 没有 python 时的兜底（curl）----
+# ---- fallback when python is absent (curl) ----
 echo "== 兜底模式：curl =="
 H=(-H "Host: $HOSTHDR")
 echo "== 1. /api/session =="; curl -s "${H[@]}" "$B/api/session"; echo

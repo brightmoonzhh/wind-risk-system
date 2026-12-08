@@ -1,14 +1,19 @@
-"""任务管理：提交、排队、执行、状态查询、结果缓存。
+"""Job management: submission, queueing, execution, status queries, result cache.
 
-设计要点
---------
-* **一任务一子进程**：每个 URock 计算都在独立子进程里跑，崩溃隔离 + JVM 内存回收。
-* **签名缓存**：同一组参数（风向/风速/网格/封顶/建筑数据）只算一次，之后秒回。
-  这是网站体验的关键 —— URock 单次计算是分钟级，不可能每次请求都重算。
-* **单并发**：默认同时只跑 1 个计算（内存约束）。可配置。
-* **实时进度**：采集子进程 stdout 里的 `[STAGE]` / `[PCT]` 标记。
-* **可取消**：URock 单次计算 30–40 分钟且没有中间检查点，所以"取消"必然是
-  丢弃式中断——杀掉整棵子进程树（runner 内部还有 JVM），半成品不进缓存。
+Design notes
+------------
+* **One subprocess per job**: every URock computation runs in its own subprocess
+  for crash isolation + JVM memory reclaim.
+* **Signature cache**: the same parameter set (direction/speed/grid/cap/building
+  data) is computed only once, then answered instantly. This is key to the site
+  experience — a single URock run takes minutes, so recomputing on every request
+  is not viable.
+* **Single concurrency**: by default only 1 computation runs at a time (memory
+  constraint). Configurable.
+* **Live progress**: parses the `[STAGE]` / `[PCT]` markers on the subprocess stdout.
+* **Cancellable**: a single URock run takes 30–40 minutes with no intermediate
+  checkpoints, so "cancel" is necessarily a discard-style interrupt — kill the
+  whole subprocess tree (the runner itself hosts a JVM); partial output is never cached.
 """
 
 from __future__ import annotations
@@ -35,22 +40,28 @@ from . import storage
 
 STAGE_RE = re.compile(r"^\[(STAGE|PCT|ERROR|WARN|INFO|DONE)\]\s*(.*)$")
 
-# 派生档（非参考风速）的临时产物目录：**不进预计算库**，服务重启即可清空。
-# 放在预计算库之外，避免 runs/ 被风速组合撑大，也避免被历史索引扫到。
+# Temporary artifact dir for derived tiers (non-reference wind speeds):
+# **not part of the precompute library**, wiped on service restart.
+# Kept outside the precompute library so runs/ is not bloated by wind-speed
+# combinations and is not picked up by the history index scan.
 DERIVED_TMP_DIR = config.WORK_DIR.parent / "_derived_runtime"
-# 派生档产物的**持久**目录（2026-11-04）：派生结果要进历史记录，历史条目在服务
-# 重启后还得能打开，所以不能放在开机就清空的 _derived_runtime 里。
-# 仍然与预计算库 runs/ 分开放，避免"派生档污染主库"。
+# **Persistent** dir for derived-tier artifacts (2026-11-04): derived results go
+# into history, and history entries must still be openable after a service
+# restart, so they cannot live in _derived_runtime (wiped at startup).
+# Still kept separate from the precompute library runs/, so derived tiers never
+# pollute the main library.
 DERIVED_DIR = config.WORK_DIR / "derived"
 
-# 派生档"等参考档"期间把参考档进度当自己的进度上报，但**封顶 99**：
-# 参考档真算占整条链路 ~99.5%（30–40 min），最后按风速缩放只要 0.1–0.2 s。
-# 封顶是为了不出现"进度 100% 但结果还没出来"（假完成比慢更伤信任）。
+# While a derived tier waits for the reference tier, the reference progress is
+# reported as its own, but **capped at 99**: the real reference computation is
+# ~99.5% of the whole chain (30–40 min), the final wind-speed scaling takes only
+# 0.1–0.2 s. The cap prevents "progress 100% but no result yet" (a false
+# completion hurts trust more than slowness).
 DERIVED_REF_PROGRESS_MAX = 99.0
 
 
 # ===========================================================================
-# 任务模型
+# Job model
 # ===========================================================================
 
 @dataclass
@@ -65,24 +76,31 @@ class Job:
     height_cap: float
     output_height: float
 
-    # 线性缩放派生档（见 app/server/derive_scaled.py）：
-    # 由参考风速档（config.REF_WIND_SPEED）缩放得到，没有跑过 URock。
+    # Linearly scaled derived tier (see app/server/derive_scaled.py):
+    # scaled from the reference wind-speed tier (config.REF_WIND_SPEED), URock
+    # was never run for it.
     speed_scale: float = 1.0
     derived_from: str | None = None
 
-    # 【2026-11-18】风廓线：power（默认）/ urban / user。
-    #   user 的廓线是**绝对风速**，与输入风速无关 ⇒ 这类任务不进派生缩放路径，
-    #   每次都是"参考档"；profile_points 只对 user 有意义（[[z, v], ...]）。
+    # 【2026-11-18】Wind profile: power (default) / urban / user.
+    #   A user profile gives **absolute wind speeds**, independent of the input
+    #   speed ⇒ such jobs never take the derived-scaling path and are always the
+    #   "reference tier"; profile_points only matters for user ([[z, v], ...]).
     profile_type: str = "power"
     profile_points: list | None = None
 
-    # 派生档是否把产物落进预计算库（runs//cache//history）。
-    # ⚠️ 必须是 False：预计算库里**只允许有 12 个参考档**（用户 2026-09-28 要求的
-    #    数据隔离）。派生是"现算现用"，0.1–0.2 s 就能重算，没有任何保留价值；
-    #    一旦落库，库/历史就会被风速组合撑爆，还会让"库里有什么"变得不可知。
+    # Whether a derived tier writes its artifacts into the precompute library
+    # (runs//cache//history).
+    # ⚠️ Must be False: the precompute library may contain **only the 12
+    #    reference tiers** (data isolation requested by the user on 2026-09-28).
+    #    Derivation is compute-on-demand, recomputing takes 0.1–0.2 s, so there is
+    #    no retention value; once persisted, the library/history would be
+    #    flooded by wind-speed combinations and "what is in the library" would
+    #    become unknowable.
     persist_artifacts: bool = True
-    # 这条参考档是"为了兑现某个非参考风速请求"才跑的（中间产物）：
-    # 它不写历史，历史只记用户真正请求的那条派生档。
+    # This reference tier is run only to fulfil some non-reference wind-speed
+    # request (intermediate artifact): it writes no history; history records only
+    # the derived tier the user actually requested.
     serves_derived: bool = False
 
     status: str = "queued"          # queued|running|done|failed|cancelled
@@ -115,15 +133,19 @@ def wind_signature(wind_speed: float, wind_direction: float,
                    vertical_res: float, height_cap: float,
                    output_height: float, domain_tag: str,
                    profile_key: str = "") -> str:
-    """参数指纹。风向按 1° 取整（URock 的输入本身就是整度级）。
+    """Parameter fingerprint. Wind direction is rounded to whole degrees (URock's input is whole-degree anyway).
 
-    ⚠️ **风速故意不参与指纹**（2026-09-24 接入线性缩放时改的）：
+    ⚠️ **Wind speed is deliberately excluded from the fingerprint** (changed on
+    2026-09-24 when linear scaling was introduced):
 
-    * 依据：URock 的风场对参考风速严格线性（§5.4 实测，见 derive_scaled.py 注释）；
-    * 结果：库里每个风向只存一份 ``config.REF_WIND_SPEED``（10 m/s）参考档，
-      其它风速由 ``derive_scaled.py`` 秒级缩放派生，不必重算 30 分钟；
-    * **不会让既有缓存失效**：库里 12 档都是在 10 m/s 下算的，指纹里的 v 本来
-      就是 10.0，所以新旧键逐位相同（12 档缓存照常命中，实测确认）。
+    * Rationale: the URock wind field is strictly linear in the reference wind
+      speed (measured in §5.4, see the notes in derive_scaled.py);
+    * Result: the library stores only one ``config.REF_WIND_SPEED`` (10 m/s)
+      reference tier per direction; other speeds are derived by
+      ``derive_scaled.py`` in seconds instead of being recomputed for 30 minutes;
+    * **It does not invalidate existing caches**: all 12 tiers in the library were
+      computed at 10 m/s and the v in the fingerprint was already 10.0, so old and
+      new keys are bit-identical (the 12 cached tiers still hit; verified by measurement).
     """
     key = json.dumps({
         "v": round(float(config.REF_WIND_SPEED), 1),
@@ -134,21 +156,22 @@ def wind_signature(wind_speed: float, wind_direction: float,
         "cap": round(float(height_cap), 1),
         "oz": round(float(output_height), 2),
         "domain": domain_tag,
-        # 【2026-11-18】风廓线：**只有非默认（power）时才进指纹**，
-        # 保证原有 12 档 power 缓存逐位命中（键完全不变）。
+        # 【2026-11-18】Wind profile: enters the fingerprint **only when not the
+        # default (power)**, guaranteeing the existing 12 power cache tiers still
+        # hit bit-for-bit (keys totally unchanged).
         **({"profile": profile_key} if profile_key else {}),
     }, sort_keys=True)
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
 def derived_signature(ref_sig: str, wind_speed: float) -> str:
-    """派生档（参考档 + 具体风速）的缓存键。"""
+    """Cache key of a derived tier (reference tier + concrete wind speed)."""
     return hashlib.sha256(
         f"{ref_sig}|v{round(float(wind_speed), 1):.1f}".encode()).hexdigest()[:16]
 
 
 def _purge_derived_runtime() -> None:
-    """清空派生档的临时产物目录（服务启动时调用；失败不影响服务）。"""
+    """Wipe the derived-tier temporary artifact dir (called at service startup; failure does not affect the service)."""
     import shutil
 
     try:
@@ -160,7 +183,7 @@ def _purge_derived_runtime() -> None:
 
 
 # ===========================================================================
-# 任务管理器
+# Job manager
 # ===========================================================================
 
 class JobManager:
@@ -174,12 +197,15 @@ class JobManager:
         self.qgis_prefix = qgis_prefix
         self.plugin_dirs = plugin_dirs
         self.max_concurrent = max(1, int(max_concurrent))
-        # 产物落盘位置可覆盖（默认 = 全局常量，即主库 app/work/library）。
-        # 留这个口子是给测试/隔离用的：测试绝不能往主库 runs/cache 里写垃圾。
+        # Artifact locations are overridable (default = global constants, i.e.
+        # the main library app/work/library). The hook exists for
+        # tests/isolation: tests must never write junk into the main library
+        # runs/cache.
         self.runs_root = Path(runs_root) if runs_root else Path(config.RUNS_DIR)
         self.cache_root = Path(cache_root) if cache_root else Path(config.CACHE_DIR)
-        # ⚠️ 必须自己建目录：`_write_cache` 在父目录不存在时会抛异常
-        #    （原来只是静默吞掉，表现成"永远不命中缓存、每次都重算"）。实测踩过。
+        # ⚠️ The dirs must be created here: `_write_cache` raises when the parent
+        #    dir is missing (previously the exception was silently swallowed and
+        #    it looked like "cache never hits, everything recomputes"). Measured.
         for _d in (self.runs_root, self.cache_root):
             try:
                 _d.mkdir(parents=True, exist_ok=True)
@@ -192,27 +218,34 @@ class JobManager:
         self._lock = threading.RLock()
         self._workers: list[threading.Thread] = []
         self._stop = threading.Event()
-        # 正在运行的子进程（job_id → Popen），取消时用来杀进程树
+        # Running subprocesses (job_id → Popen); used to kill the process tree on cancel
         self._procs: dict[str, subprocess.Popen] = {}
-        # 已请求取消的 job_id：worker 取到队列里的任务时先看这里，避免白启动
+        # job_ids already requested to cancel: the worker checks this when picking a
+        # queued job, to avoid a pointless launch
         self._cancel_requested: set[str] = set()
-        # 等参考档的派生请求（参考档签名 → [(派生 job_id, 风速), ...]）：
-        # 参考档算完后由 _fulfil_pending 统一兑现，不必让用户重提
+        # Derived requests waiting for a reference tier (reference signature →
+        # [(derived job_id, wind speed), ...]): after the reference tier finishes,
+        # _fulfil_pending fulfils them all, so the user need not resubmit
         self._pending: dict[str, list[tuple[str, float]]] = {}
-        # 已经计过"复用次数"的派生任务（保证一次派生只 +1，见 _apply_derivation）
+        # Derived jobs whose "reuse count" has already been bumped (ensures one
+        # derivation bumps only once, see _apply_derivation)
         self._bump_done: set[str] = set()
 
-    # ------------------------------------------------------------- 生命周期
+    # ------------------------------------------------------------ life cycle
     def reindex_reference_cache(self) -> int:
-        """把历史里已有的"参考风速档"重新登记成可复用参考档。
+        """Re-register existing "reference wind-speed tiers" from history as reusable reference tiers.
 
-        【2026-12-04】背景：可复用索引只来自 `work/cache/*.json`。历史上有些目录
-        只有结果、没有缓存文件（旧版本写的、或缓存被清理过），结果就是——
-        明明库里有 10 m/s 参考档，提交 12 m/s 时仍会**重新排一次真算**，
-        `_bump_reuse` 也就永远不触发，管理端的"调用次数"一直显示 0。
+        【2026-12-04】Background: the reusable index comes only from
+        `work/cache/*.json`. Some historical directories have results but no
+        cache file (written by an older version, or the cache was cleaned up), so
+        the outcome was — even though the library has a 10 m/s reference tier,
+        submitting 12 m/s still **re-queues a real computation**, `_bump_reuse`
+        never triggers, and the admin panel's "call count" always shows 0.
 
-        这里在服务启动时扫一遍历史，把缺的参考档补回索引与缓存文件；
-        指纹仍用 `wind_signature`（含 domain_tag），所以域变了自然不会被误认。
+        This scans history at service startup and restores missing reference
+        tiers into the index and cache files; the fingerprint still uses
+        `wind_signature` (including domain_tag), so a changed domain is not
+        mistaken for a match.
         """
         n = 0
         try:
@@ -234,7 +267,7 @@ class JobManager:
                     continue
                 prof = str(it.get("profile_type") or "power").lower()
                 if prof not in ("power", "urban"):
-                    continue          # user 廓线不参与线性缩放，不进参考档索引
+                    continue          # user profiles do not scale linearly, not in the reference index
                 sig = wind_signature(
                     ref_speed, it.get("wind_direction") or 0.0,
                     it.get("ref_wind_height") or config.REF_WIND_HEIGHT,
@@ -285,9 +318,11 @@ class JobManager:
         return n
 
     def start(self) -> None:
-        # 派生档产物是临时的：服务一起来就清掉，避免长期堆积（重算只要 0.1–0.2 s）。
+        # Derived-tier artifacts are temporary: wipe them as soon as the service
+        # starts, to avoid long-term accumulation (recomputing takes only 0.1–0.2 s).
         _purge_derived_runtime()
-        # 【2026-12-04】补回历史参考档的可复用索引（否则调用次数永远为 0）
+        # 【2026-12-04】Restore the reusable index of historical reference tiers
+        # (otherwise the call count stays 0 forever)
         try:
             self.reindex_reference_cache()
         except Exception as exc:                              # noqa: BLE001
@@ -300,20 +335,21 @@ class JobManager:
 
     def stop(self) -> None:
         self._stop.set()
-        # 关服务时别把计算进程留成孤儿（它们各占几个 GB 内存）
+        # Do not leave computation processes orphaned when shutting down (each holds several GB of memory)
         with self._lock:
             procs = list(self._procs.items())
         for job_id, proc in procs:
             self._kill_tree(proc)
 
-    # --------------------------------------------------------------- 取消
+    # --------------------------------------------------------------- cancel
     @staticmethod
     def _kill_tree(proc: subprocess.Popen) -> None:
-        """结束子进程**及其全部后代**。
+        """Terminate the subprocess **and all of its descendants**.
 
-        为什么必须杀树：URock runner 内部会通过 JPype 起一个 JVM，QGIS/GDAL
-        也可能再派生子进程；只杀父进程会留下占着几 GB 内存的孤儿进程。
-        Windows 用 taskkill /T，POSIX 靠 start_new_session 建的进程组。
+        Why the tree must be killed: the URock runner starts a JVM through JPype,
+        and QGIS/GDAL may spawn further subprocesses; killing only the parent
+        leaves orphans holding several GB of memory.
+        On Windows use taskkill /T; on POSIX rely on the process group created by start_new_session.
         """
         if proc.poll() is not None:
             return
@@ -328,9 +364,10 @@ class JobManager:
                 proc.kill()
             except Exception:                                 # noqa: BLE001
                 pass
-        # 【2026-10-28】兜底：runner 里写过 `_engine.pid`（引擎自己的 pid）。
-        # 万一引擎不在 runner 的进程组里（历史版本留下的 start_new_session），
-        # 这里按 pid 再补一刀，避免"显示已取消、引擎还在跑"。
+        # 【2026-10-28】Fallback: the runner writes `_engine.pid` (the engine's own pid).
+        # If the engine is not in the runner's process group (start_new_session
+        # left over from an older version), kill it again by pid here, so we never
+        # report "cancelled" while the engine is still running.
         try:
             for pidf in Path(proc.args[proc.args.index("--spec") + 1]).parent.glob("_engine.pid"):
                 ep = int(pidf.read_text(encoding="utf-8").strip() or 0)
@@ -340,18 +377,21 @@ class JobManager:
             pass
 
     def cancel(self, job_id: str) -> tuple[bool, str]:
-        """取消任务，返回 (是否受理, 说明)。
+        """Cancel a job, returns (accepted, explanation).
 
-        · 排队中：只打标记，worker 取到时直接跳过（不启动任何进程）；
-        · 运行中：杀掉整棵子进程树，状态置 cancelled；
-        · 已完成/已失败/已取消：不受理（避免把成功结果改坏）。
-        · 派生档（等参考档的那条）：它自己没有进程，取消它时**顺带**把为它服务的
-          参考档也停掉（仅当参考档已经没有任何别的风速在等）——
-          用户 2026-10-29 明确要求：否则点了取消，机器还要白算 30–40 分钟。
-        半成品不进缓存（缓存只在成功时写），所以取消后重新提交会重新算。
+        · Queued: only set the flag, the worker skips it (no process is started);
+        · Running: kill the whole subprocess tree, set status to cancelled;
+        · Done/failed/cancelled: not accepted (so a successful result is never corrupted).
+        · Derived tier (the one waiting for a reference tier): it has no process of
+          its own; cancelling it **also** stops the reference tier serving it (only
+          when no other wind speed is still waiting on that reference tier) —
+          explicitly requested by the user on 2026-10-29: otherwise the machine
+          still burns 30–40 minutes after the user clicked cancel.
+        Partial output is never cached (the cache is written only on success), so
+        resubmitting after a cancel recomputes from scratch.
         """
-        linked: str | None = None      # 应当连带取消的参考档 job_id
-        others = 0                     # 同一参考档上还有几个别的风速在等
+        linked: str | None = None      # reference job_id that should be cancelled too
+        others = 0                     # how many other wind speeds wait on the same reference
         with self._lock:
             job = self.jobs.get(job_id)
             if job is None:
@@ -367,15 +407,17 @@ class JobManager:
             proc = self._procs.get(job_id)
 
             if proc is None:
-                # 还在队列里：标记即可，worker 会跳过
+                # Still in the queue: flagging is enough, the worker will skip it
                 job.status = "cancelled"
                 job.stage = "已取消（排队中，未开始计算）"
                 job.finished_at = time.time()
                 job.error = None
                 self._persist(job)
-                # 派生档：从"等参考档"名单里摘掉，并判断要不要连参考档一起停
+                # Derived tier: remove it from the "waiting for reference" list and
+                # decide whether the reference tier must be stopped as well
                 linked, others = self._drop_pending(job)
-                # 万一它自己是参考档（有派生档在等）：别让等待者一直挂着
+                # In case it is itself a reference tier (with derived tiers waiting):
+                # do not leave the waiters hanging forever
                 if not job.derived_from:
                     self._fail_pending(job)
             else:
@@ -384,7 +426,8 @@ class JobManager:
                 self._persist(job)
 
         if proc is not None:
-            # 杀进程放在锁外：taskkill 可能要几秒，不能占着管理器锁
+            # Killing the process happens outside the lock: taskkill can take
+            # seconds and must not hold the manager lock
             self._kill_tree(proc)
             with self._lock:
                 if job.finished_at is None:
@@ -396,7 +439,8 @@ class JobManager:
             msg = "排队中，未开始计算"
 
         if linked:
-            # 参考档没人再等了 → 一并取消（递归一层；参考档自己没有 derived_from）
+            # Nobody waits for the reference tier anymore → cancel it as well
+            # (one recursion level; a reference tier has no derived_from itself)
             ref_job = self.get(linked)
             name = (f"{ref_job.wind_speed:g} m/s 参考档"
                     if ref_job is not None else "参考档")
@@ -407,16 +451,19 @@ class JobManager:
             ref_job = self.get(job.derived_from)
             name = (f"{ref_job.wind_speed:g} m/s 参考档"
                     if ref_job is not None else "参考档")
-            # 还有别的风速在等同一份参考档 → 它必须继续算，要说清楚
+            # Other wind speeds still wait on the same reference tier → it must keep
+            # computing, and that has to be stated clearly
             msg += f"；{name}仍被其他 {others} 个风速占用，继续计算"
         return True, msg
 
     def _drop_pending(self, job: Job) -> tuple[str | None, int]:
-        """把派生档从"等参考档"的挂起名单里摘掉。
+        """Remove a derived tier from the "waiting for reference" pending list.
 
-        返回 ``(应当连带取消的参考档 job_id | None, 该参考档上剩余的等待者数)``。
-        连带取消的条件：摘掉后它已经没有任何等待者，且它自己还在排队/运行。
-        ⚠️ 调用者必须已持有 self._lock。
+        Returns ``(reference job_id that should be cancelled too | None, number of
+        remaining waiters on that reference tier)``.
+        The cascading cancel condition: after removal it has no waiters left and
+        it is still queued/running.
+        ⚠️ The caller must already hold self._lock.
         """
         if not job.derived_from:
             return None, 0
@@ -425,17 +472,17 @@ class JobManager:
             return None, 0
         lst = self._pending.get(ref.signature)
         if not lst or all(jid != job.job_id for jid, _ in lst):
-            return None, 0                 # 不在挂起名单里（已兑现 / 参考档在缓存里）
+            return None, 0                 # not in the pending list (already fulfilled / reference is cached)
         rest = [(jid, sp) for jid, sp in lst if jid != job.job_id]
         if rest:
             self._pending[ref.signature] = rest
-            return None, len(rest)         # 还有别的风速在等 → 参考档必须继续算
+            return None, len(rest)         # other speeds still wait → the reference must keep computing
         self._pending.pop(ref.signature, None)
         if ref.status in ("queued", "running"):
             return ref.job_id, 0
         return None, 0
 
-    # ----------------------------------------------------------------- 提交
+    # ------------------------------------------------------------------ submit
     def submit(self, wind_speed: float, wind_direction: float,
                ref_wind_height: float | None = None,
                horizontal_res: float | None = None,
@@ -445,12 +492,14 @@ class JobManager:
                force: bool = False,
                profile_type: str = "power",
                profile_points: list | None = None) -> Job:
-        """提交一次风况。
+        """Submit one wind condition.
 
-        风速维度不再进指纹：库里每个风向只存一份**参考风速档**
-        （``config.REF_WIND_SPEED``，当前 10 m/s），其它风速由它线性缩放派生
-        （`app/server/derive_scaled.py`，几秒出结果）。参考档本身不在时才排一次
-        真实计算，并把等待它的各个风速请求挂起，算完自动兑现。
+        Wind speed no longer enters the fingerprint: the library stores only one
+        **reference wind-speed tier** per direction (``config.REF_WIND_SPEED``,
+        currently 10 m/s), and other speeds are derived from it by linear scaling
+        (`app/server/derive_scaled.py`, result in seconds). A real computation is
+        queued only when the reference tier itself is missing; the wind-speed
+        requests waiting for it are suspended and fulfilled automatically once it finishes.
         """
         ref_wind_height = ref_wind_height or config.REF_WIND_HEIGHT
         horizontal_res = horizontal_res or config.HORIZONTAL_RES
@@ -460,7 +509,7 @@ class JobManager:
 
         ref_speed = float(config.REF_WIND_SPEED)
         domain_tag = self._domain_tag()
-        # 廓线进指纹：power（默认）不带这个键 ⇒ 与历史缓存逐位兼容
+        # Profile enters the fingerprint: power (default) omits this key ⇒ bit-compatible with historical caches
         profile_type = str(profile_type or "power").lower()
         if profile_type not in ("power", "urban", "user"):
             raise ValueError(f"profile_type 非法：{profile_type}")
@@ -486,12 +535,15 @@ class JobManager:
             "profile_type": profile_type,
             "profile_points": profile_points if profile_type == "user" else None,
         }
-        # user 廓线是绝对风速（URock 忽略 V_ref）⇒ 不能走"10 m/s 基准 + 线性缩放"，
-        # 一律当真算的参考档；urban 与 power 一样对 V_ref 线性，仍可派生。
+        # A user profile gives absolute wind speeds (URock ignores V_ref) ⇒ it
+        # cannot take the "10 m/s baseline + linear scaling" path and is always a
+        # real-computed reference tier; urban is linear in V_ref like power, so it
+        # can still be derived.
         #
-        # 【2026-12-01】存储预检：估算本次体积，空间不够先按"复用最少→最旧"
-        # 删参考档（连带同参数不同风速的历史条目）；仍不够则抛 StorageError →
-        # HTTP 层转 507，不启动计算。
+        # 【2026-12-01】Storage preflight: estimate this run's size; if space is
+        # short, delete reference tiers by "least reused → oldest" (together with
+        # same-parameter history entries at other wind speeds); if still short,
+        # raise StorageError → the HTTP layer returns 507, no computation starts.
         if config.RETENTION_ON:
             self._preflight_storage(horizontal_res, vertical_res,
                                     height_cap, profile_type)
@@ -501,7 +553,7 @@ class JobManager:
             return self._submit_reference(ref_speed, ref_sig, params, force)
         return self._submit_derived(float(wind_speed), ref_sig, params, force)
 
-    # ---------------------------------------------------- 参考风速档（真算）
+    # ---------------------------------------------------- Reference wind tier (real compute)
     def _submit_reference(self, speed: float, sig: str, params: dict,
                           force: bool) -> Job:
         with self._lock:
@@ -542,7 +594,7 @@ class JobManager:
         self._by_signature[sig] = job.job_id
         return job
 
-    # --------------------------------------------- 非参考风速（线性缩放派生）
+    # --------------------------------------------- Non-reference wind speed (linear-scaling derived)
     def _submit_derived(self, speed: float, ref_sig: str, params: dict,
                         force: bool) -> Job:
         dsig = derived_signature(ref_sig, speed)
@@ -561,16 +613,19 @@ class JobManager:
 
             ref = None if force else self._load_cache(ref_sig)
             if ref is None:
-                # 参考档还没算过：先让它排上队，再把本请求挂起；
-                # 参考档算完会在 _fulfil_pending 里自动缩放兑现。
+                # The reference tier has not been computed yet: queue it first, then
+                # suspend this request; once the reference tier finishes,
+                # _fulfil_pending scales and fulfils it automatically.
                 ref_job = self._submit_reference(
                     float(config.REF_WIND_SPEED), ref_sig, params, force)
-                # 标记：这条 10 m/s 档只是中间产物，算完不写历史
+                # Flag: this 10 m/s tier is only an intermediate artifact, no history on completion
                 ref_job.serves_derived = True
                 if ref_job.status == "done" and ref_job.result:
-                    # 边界：参考档已经完成、但磁盘缓存缺失（写缓存失败 / 产物被清），
-                    # 此刻 _fulfil_pending 早就跑过了 —— 再挂起就永远没人兑现，
-                    # 表现成"进度 0% 一直不动"。直接拿它的产物派生，不排队。
+                    # Edge case: the reference tier is already done but the on-disk
+                    # cache is missing (cache write failed / artifacts cleaned);
+                    # _fulfil_pending has long since run —— suspending now would
+                    # never be fulfilled and shows up as "progress stuck at 0%".
+                    # Derive directly from its artifacts, no queueing.
                     ref = {"job_id": ref_job.job_id, "run_dir": ref_job.run_dir,
                            "result": ref_job.result}
                 else:
@@ -579,9 +634,10 @@ class JobManager:
                     job = Job(job_id=job_id, signature=dsig, wind_speed=speed,
                               speed_scale=round(speed / float(config.REF_WIND_SPEED), 6),
                               derived_from=ref_job.job_id,
-                              # status 仍是 queued（本任务确实还没开始算），
-                              # 但 created_at/started_at 从**提交那一刻**起算：
-                              # 等参考档也是等，否则"已用时"会一直显示 0:00。
+                              # status is still queued (this job has not started computing),
+                              # but created_at/started_at count from the **moment of submission**:
+                              # waiting for the reference tier is still waiting, otherwise
+                              # "elapsed" would keep showing 0:00.
                               status="queued", progress=0.0,
                               created_at=now, started_at=now,
                               stage=(f"排队中（等 {config.REF_WIND_SPEED:g} m/s 参考档"
@@ -593,13 +649,14 @@ class JobManager:
                     Path(job.run_dir).mkdir(parents=True, exist_ok=True)
                     self._pending.setdefault(ref_sig, []).append((job_id, speed))
                     return job
-        # 参考档产物已就绪（磁盘缓存，或上面的 done 边界）→ 直接派生（几秒）
+        # Reference artifacts are ready (disk cache, or the done edge case above) → derive directly (seconds)
         return self._derive_new_job(ref, speed, dsig, params)
 
     def _derive_new_job(self, ref: dict, speed: float, dsig: str,
                         params: dict) -> Job:
         job_id = uuid.uuid4().hex[:12]
-        # ⚠️ 派生档的产物写到库外的临时目录，**不写进预计算库的 runs/**。
+        # ⚠️ Derived-tier artifacts are written to a temp dir outside the library,
+        # **never into the precompute library runs/**.
         run_dir = DERIVED_DIR / job_id
         run_dir.mkdir(parents=True, exist_ok=True)
         now = time.time()
@@ -613,7 +670,8 @@ class JobManager:
         try:
             self._apply_derivation(job, ref, speed)
         except Exception as exc:                                  # noqa: BLE001
-            # 缩放失败别把 job 卡在 running（前端会一直转圈 50%），标记失败并返回
+            # Do not leave the job stuck in running when scaling fails (the front
+            # end would spin at 50% forever); mark it failed and return
             traceback.print_exc()
             with self._lock:
                 job.status = "failed"
@@ -625,7 +683,7 @@ class JobManager:
         return job
 
     def _derive_artifacts(self, ref: dict, out_dir: Path, speed: float) -> dict:
-        """把参考档产物线性缩放写进 out_dir（只碰产物，不改任务状态）。"""
+        """Linearly scale the reference-tier artifacts into out_dir (touches artifacts only, not job state)."""
         art = (ref.get("result") or {}).get("artifacts") or {}
         hws = art.get("hws_tif")
         if not hws or not Path(hws).exists():
@@ -637,7 +695,7 @@ class JobManager:
             gust_factor=config.GUST_FACTOR)
 
     def _apply_derivation(self, job: Job, ref: dict, speed: float) -> None:
-        """生成缩放产物 → 写 result.json → 把 job 置 done（含缓存与历史）。"""
+        """Generate the scaled artifacts → write result.json → mark the job done (including cache and history)."""
         info = self._derive_artifacts(ref, Path(job.run_dir), speed)
         scale = info["scale"]
         ref_res = ref.get("result") or {}
@@ -665,7 +723,8 @@ class JobManager:
         now = time.time()
         with self._lock:
             if job.job_id in self._cancel_requested:
-                # 用户在最后 0.2 s 的缩放里点了取消 → 取消优先，别把结果盖回"完成"
+                # The user hit cancel during the final 0.2 s of scaling → cancel
+                # wins, do not overwrite the result with "done"
                 job.status = "cancelled"
                 job.stage = "已取消（用户中断）"
                 job.progress = min(job.progress, 99.0)
@@ -680,8 +739,10 @@ class JobManager:
             job.derived_from = ref.get("job_id")
             job.started_at = job.started_at or now
             job.finished_at = now
-        # 派生档虽然不写进主库 runs/，但它是**用户真正请求的那一档**：
-        # 必须持久化（历史条目要能重开）+ 写缓存（同参数再提交秒回）+ **写历史**。
+        # A derived tier is not written into the main library runs/, but it is
+        # **the tier the user actually requested**: it must be persisted (history
+        # entries must reopen) + cached (same parameters resubmit instantly) +
+        # **written to history**.
         self._persist(job)
         self._write_cache(job)
         try:
@@ -691,9 +752,10 @@ class JobManager:
                   flush=True)
         except Exception as exc:                                  # noqa: BLE001
             print(f"[job] 写入历史记录失败：{exc}", flush=True)
-        # 【2026-12-01】参考档被复用一次（派生档从它缩放出来）+ 体积/空间兜底
-        # 【2026-12-04】加"每个派生任务只计一次"的闸：同一次派生可能被重复走到
-        #   （重试/补偿路径），实测会出现一次 +2，导致管理端的调用次数虚高。
+        # 【2026-12-01】The reference tier was reused once (a derived tier was scaled from it) + size/space fallback
+        # 【2026-12-04】Add a "count each derived job only once" gate: the same
+        #   derivation can be reached repeatedly (retry/compensation paths);
+        #   measured +2 per run, making the admin call count inflated.
         with self._lock:
             _first_bump = job.job_id not in self._bump_done
             self._bump_done.add(job.job_id)
@@ -703,7 +765,7 @@ class JobManager:
             self._post_run_storage(job)
 
     def _fail_pending(self, ref_job: Job) -> None:
-        """参考档失败/被取消 → 把等它的派生请求也置为失败，别让它们一直挂着。"""
+        """Reference tier failed/cancelled → fail the derived requests waiting on it, so they do not hang."""
         with self._lock:
             pending = self._pending.pop(ref_job.signature, [])
         for job_id, _speed in pending:
@@ -721,7 +783,7 @@ class JobManager:
             self._persist(job)
 
     def _fulfil_pending(self, ref_job: Job) -> None:
-        """参考档算完后，兑现挂在它上面的各个风速派生请求。"""
+        """After the reference tier finishes, fulfil the wind-speed derived requests attached to it."""
         with self._lock:
             pending = self._pending.pop(ref_job.signature, [])
         if not pending:
@@ -747,12 +809,13 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         return self.jobs.get(job_id)
 
-    # ------------------------------------------------------------ 进度视图
+    # ------------------------------------------------------------ progress view
     def _reference_of(self, job: Job) -> Job | None:
-        """派生档正在"等参考档"时，返回它等的那条参考档任务（否则 None）。
+        """While a derived tier is "waiting for the reference tier", return the reference job it waits on (else None).
 
-        ⚠️ 只在派生档还是 queued/running 时返回：已完成/已取消/已失败的派生档
-        必须按**自己的**状态显示，不能拿参考档的 100% 冒充自己的进度。
+        ⚠️ Returns only while the derived tier is still queued/running: a
+        done/cancelled/failed derived tier must display **its own** status; the
+        reference tier's 100% must not masquerade as its own progress.
         """
         if not job.derived_from or job.status not in ("queued", "running"):
             return None
@@ -764,17 +827,21 @@ class JobManager:
         return ref
 
     def view(self, job: Job) -> dict:
-        """任务视图（返回给前端的 JSON）。**不要用 to_dict() 直接回前端。**
+        """Job view (the JSON returned to the front end). **Do not return to_dict() directly.**
 
-        为什么需要这一层：提交非参考风速（比如 15 m/s）时，系统先自动排一条
-        10 m/s 参考档真算，派生档自己只是"挂起等 + 最后缩 0.2 s"。直接用
-        to_dict()，前端拿到的派生档进度**永远是 0**（参考档的进度没人上报），
-        所以进度条 30–40 分钟一动不动 —— 用户实测反馈的就是这个。
+        Why this layer is needed: when a non-reference wind speed (say 15 m/s) is
+        submitted, the system first queues a real 10 m/s reference computation;
+        the derived tier itself is just "suspended waiting + 0.2 s of scaling at
+        the end". Using to_dict() directly, the front end gets a derived-tier
+        progress of **always 0** (nobody reports the reference tier's progress), so
+        the progress bar sits still for 30–40 minutes — that is exactly what the
+        user reported from measurement.
 
-        这里把参考档的进度/阶段接到派生档上，前端一行都不用改就能看到进度。
+        Here the reference tier's progress/stage is attached to the derived tier,
+        so the front end shows progress without changing a single line.
         """
         d = job.to_dict()
-        # 不是本管理器管的 job（服务重启后从磁盘恢复的）→ 原样返回
+        # Not a job owned by this manager (restored from disk after a restart) → return as is
         if self.jobs.get(job.job_id) is not job:
             return d
         ref = self._reference_of(job)
@@ -784,26 +851,29 @@ class JobManager:
         scale = float(job.speed_scale or 1.0)
         verb = {"running": "计算中", "queued": "排队中",
                 "done": "已完成"}.get(ref.status, "处理中")
-        # 参考档还在排队时进度必然是 0%，写"0%"只会让人以为卡住
+        # When the reference tier is still queued the progress is necessarily 0%;
+        # writing "0%" would just make it look stuck
         head = f"{ref.wind_speed:g} m/s 参考档{verb}"
         if ref.status != "queued":
             head += f" {rp:.0f}%"
         detail = (ref.stage or "").strip()
         suffix = f"（{detail}）" if detail and detail != verb else ""
         d.update({
-            "phase": "reference",       # reference = 正在算参考档，之后才轮到缩放
+            "phase": "reference",       # reference = the reference tier is computing; scaling comes later
             "ref_job_id": ref.job_id,
             "ref_status": ref.status,
             "ref_progress": round(rp, 1),
             "ref_stage": ref.stage,
             "ref_wind_speed": ref.wind_speed,
             "ref_elapsed_s": ref.elapsed_s,
-            # 进度条用这个值：跟参考档走，封顶 99%（最后 1% 留给缩放落地）
+            # The progress bar uses this value: it follows the reference tier, capped
+            # at 99% (the last 1% is reserved for the scaling to land)
             "progress": round(min(DERIVED_REF_PROGRESS_MAX, rp), 1),
             "stage": f"{head}{suffix} · 算完后按风速 ×{scale:g} 线性缩放",
         })
         if ref.status == "done":
-            # 参考档刚完成、_fulfil_pending 还没跑到：别显示"计算中 100%"
+            # The reference tier just finished and _fulfil_pending has not run yet:
+            # do not show "computing 100%"
             d["stage"] = (f"{ref.wind_speed:g} m/s 参考档已完成，"
                           f"正在按风速 ×{scale:g} 线性缩放…")
             d["progress"] = DERIVED_REF_PROGRESS_MAX
@@ -815,12 +885,13 @@ class JobManager:
                           reverse=True)
         return jobs[:limit]
 
-    # --------------------------------------------------------------- 内部
+    # --------------------------------------------------------------- internal
     def _domain_tag(self) -> str:
-        """用 domain.json 的内容指纹作为缓存键的一部分。
+        """Use a content fingerprint of domain.json as part of the cache key.
 
-        建筑数据或封顶参数一变，指纹就变，旧缓存自动失效 —— 避免用旧结果
-        冒充新数据的结果。
+        When the building data or the cap parameter changes, the fingerprint
+        changes and old caches are invalidated automatically — so old results are
+        never passed off as results for new data.
         """
         dj = self.domain_dir / "domain.json"
         if not dj.exists():
@@ -846,14 +917,15 @@ class JobManager:
             data = json.loads(p.read_text(encoding="utf-8"))
         except Exception:                                     # noqa: BLE001
             return None
-        # 产物必须真实存在，否则视为失效
+        # The artifacts must really exist, otherwise treat as invalid
         art = (data.get("result") or {}).get("artifacts") or {}
         hws = art.get("hws_tif")
         if not hws or not Path(hws).exists():
             return None
-        # 【2026-12-01】复用计数：存储清理时"优先删最少被复用的结果"靠它
-        # last_used_at 同时更新 —— 并列时按"最久没被用过"删（LRU），
-        # 否则新算出、复用次数 0 的结果会被误伤。
+        # 【2026-12-01】Reuse counter: storage cleanup relies on it to "delete the
+        # least-reused results first"; last_used_at is updated as well — on a tie,
+        # delete by "longest unused" (LRU), otherwise newly computed results with
+        # reuse count 0 would be hit by mistake.
         try:
             p.write_text(json.dumps({**data,
                                      "reuse": int(data.get("reuse") or 0) + 1,
@@ -875,7 +947,7 @@ class JobManager:
     def _write_cache(self, job: Job) -> None:
         if job.status != "done":
             return
-        # 覆盖写时要保住旧的复用计数（重算同一签名不应把统计清零）
+        # Overwriting must preserve the old reuse counter (recomputing the same signature should not reset the stats)
         old = {}
         try:
             old = json.loads(self._cache_path(job.signature)
@@ -890,11 +962,11 @@ class JobManager:
             "created_at": job.created_at,
             "started_at": job.started_at,
             "finished_at": job.finished_at,
-            # 存储清理用：复用次数与"最后一次被使用的时间"（LRU 依据）
+            # For storage cleanup: reuse count and "last time used" (LRU basis)
             "reuse": int(old.get("reuse") or 0),
             "last_used_at": float(old.get("last_used_at")
                                   or job.finished_at or time.time()),
-            # 派生档（线性缩放）的溯源信息
+            # Provenance info for a derived tier (linear scaling)
             "speed_scale": job.speed_scale,
             "derived_from": job.derived_from,
             "params": {
@@ -914,22 +986,24 @@ class JobManager:
                 json.dumps(payload, indent=2, ensure_ascii=False),
                 encoding="utf-8")
         except Exception as exc:                              # noqa: BLE001
-            # 不要静默吞：缓存写失败会导致"每次重算"，是必须能被看见的故障
+            # Do not swallow silently: a failed cache write causes "recompute every
+            # time" and is a fault that must be visible
             print(f"[job] ⚠️ 写缓存失败（{job.signature}）：{exc}", flush=True)
 
-    # ------------------------------------------------ 存储预算（2026-12-01）
+    # ------------------------------------------------ Storage budget (2026-12-01)
     def _active_run_dirs(self, exclude_job_id=None) -> list:
-        """排队中/运行中任务的产物目录 —— 清理时必须跳过。"""
+        """Artifact dirs of queued/running jobs —— must be skipped during cleanup."""
         with self._lock:
             return [j.run_dir for j in self.jobs.values()
                     if j.status in ("queued", "running")
                     and j.job_id != exclude_job_id]
 
     def _bump_reuse(self, sig, job_id=None) -> None:
-        """参考档被复用一次（派生档从它缩放出来）计数 +1，并记录使用时间。
+        """The reference tier was reused once (a derived tier was scaled from it): count +1 and record the usage time.
 
-        【2026-12-04】按派生任务 id 去重（记进缓存文件的 bumped_jobs）：
-        同一次派生会被多条路径重复走到，实测一次提交 +2，导致"调用次数"虚高。
+        【2026-12-04】Deduplicate by derived job id (recorded in the cache file's
+        bumped_jobs): the same derivation is reached repeatedly by several paths;
+        measured +2 per submission, making the "call count" inflated.
         """
         if not sig:
             return
@@ -950,7 +1024,7 @@ class JobManager:
             pass
 
     def _preflight_storage(self, res, dz, cap, profile) -> dict:
-        """提交前预检：空间不够先按"复用最少→最旧"删参考档；仍不够则拒绝提交。"""
+        """Pre-submit preflight: if space is short, delete reference tiers by "least reused → oldest" first; if still short, reject the submission."""
         r = get_reclaimer()
         est = r.estimate(res, dz, cap, profile)
         hist = get_history()
@@ -982,7 +1056,7 @@ class JobManager:
         return summary
 
     def _post_run_storage(self, job: Job) -> None:
-        """结果落盘后：记录实测体积；可用 < 保底 则继续删最久未复用的参考档。"""
+        """After results land on disk: record the measured size; if free < floor, keep deleting the longest-unreused reference tiers."""
         r = get_reclaimer()
         try:
             est = r.estimate(job.horizontal_res, job.vertical_res,
@@ -1048,22 +1122,24 @@ class JobManager:
             "output_heights": f"{job.output_height:g}",
             "output_filename": "urock_output",
             "profile_type": job.profile_type,
-            # user 廓线的 CSV 由 _run_job 落在任务目录里，这里只给路径
+            # The user-profile CSV is written into the job dir by _run_job; only the path goes here
             "profile_file": (str(Path(job.run_dir) / "profile.csv")
                              if job.profile_type == "user" else ""),
             "save_vector": True,
             "qgis_prefix": self.qgis_prefix,
             "plugin_dirs": self.plugin_dirs,
-            # 本任务所属的**域目录**：runner 用它读 domain.json 做内存预检。
-            # 不传就会读默认域的 domain.json，把单元数估错（实测踩过）。
+            # The **domain dir** this job belongs to: the runner reads domain.json
+            # from it for the memory preflight. Without it the default domain's
+            # domain.json is read and the cell count is estimated wrong (measured).
             "domain_dir": str(self.domain_dir),
-            # 本任务实际使用的高度封顶（前端可自定义；预检要按它算层数）
+            # The height cap actually used by this job (the front end may customize
+            # it; the preflight must count layers from it)
             "height_cap": float(job.height_cap),
         }
 
     def _run_job(self, job: Job) -> None:
         with self._lock:
-            # 排队期间被取消：直接跳过，不启动任何进程
+            # Cancelled while queued: skip it, no process is started
             if job.job_id in self._cancel_requested or job.status == "cancelled":
                 job.status = "cancelled"
                 job.stage = "已取消（排队中，未开始计算）"
@@ -1078,7 +1154,7 @@ class JobManager:
         self._persist(job)
 
         spec = self._build_spec(job)
-        # 【2026-11-18】自定义廓线：把点列写成 URock 认的两列 CSV（无表头）
+        # 【2026-11-18】Custom profile: write the point list as the two-column CSV URock expects (no header)
         if job.profile_type == "user" and job.profile_points:
             try:
                 prof_path = Path(job.run_dir) / "profile.csv"
@@ -1097,17 +1173,17 @@ class JobManager:
         env["JAVA_TOOL_OPTIONS"] = config.JAVA_TOOL_OPTIONS
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-        # 【S2 · 2026-10-27】计算内核可切换：
-        #   LW_RUNNER=engine（默认）→ engine_runner.py（本项目自有引擎 run_prod.sh）
-        #   LW_RUNNER=qgis          → urock_runner.py（旧的 QGIS/UMEP 路径，留作对照）
+        # 【S2 · 2026-10-27】The compute kernel is switchable:
+        #   LW_RUNNER=engine (default) → engine_runner.py (this project's own engine run_prod.sh)
+        #   LW_RUNNER=qgis            → urock_runner.py (old QGIS/UMEP path, kept for comparison)
         _runner_name = os.environ.get("LW_RUNNER", "engine").strip().lower()
         _runner_file = ("urock_runner.py" if _runner_name == "qgis"
                         else "engine_runner.py")
         runner = Path(__file__).resolve().parent / _runner_file
         cmd = [sys.executable, str(runner), "--spec", str(spec_path)]
 
-        # 说明：stdout 必须管道读取以解析进度；stderr 合并进 stdout。
-        # start_new_session（POSIX）让子进程自成进程组，取消时能整组杀干净。
+        # Note: stdout must be read through a pipe to parse progress; stderr is merged into stdout.
+        # start_new_session (POSIX) makes the subprocess its own process group, so cancel can kill the whole group.
         proc = subprocess.Popen(
             cmd, env=env, cwd=str(Path(__file__).resolve().parent.parent),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1162,7 +1238,8 @@ class JobManager:
         cancelled = job.job_id in self._cancel_requested
         with self._lock:
             if cancelled:
-                # 取消优先：进程被杀后 rc 必然非 0，不能据此报"失败"
+                # Cancel wins: rc is necessarily non-zero after the process is
+                # killed, so it cannot be used to report "failed"
                 job.status = "cancelled"
                 job.stage = "已取消（用户中断）"
                 job.progress = min(job.progress, 99.0)
@@ -1179,9 +1256,9 @@ class JobManager:
                 job.error = (result or {}).get("error") or \
                     f"计算进程退出码 {rc}"
 
-        # 计算成功后导出可视化数据（格子二进制 + 建筑 3D 模型）。
-        # 放在这里而不是子进程里，是因为它只需要 GDAL，不需要 QGIS；
-        # 而且失败时不应该让整个任务算作失败。
+        # Export visualization data after a successful computation (cell binary + building 3D model).
+        # It lives here rather than in the subprocess because it only needs GDAL,
+        # not QGIS; and a failure here must not fail the whole job.
         if job.status == "done":
             self._export_viz(job)
 
@@ -1189,7 +1266,7 @@ class JobManager:
         if job.status == "done":
             self._write_cache(job)
             if job.serves_derived:
-                # 它只是为派生请求服务的中间产物：历史里只留用户请求的那一档
+                # It is only an intermediate artifact serving derived requests: history keeps only the tier the user requested
                 print(f"[job] 参考档 {job.job_id} 仅为派生请求服务，不写历史",
                       flush=True)
             else:
@@ -1197,17 +1274,17 @@ class JobManager:
                     get_history().add(job)
                 except Exception as exc:                      # noqa: BLE001
                     print(f"[job] 写入历史记录失败：{exc}", flush=True)
-            # 参考档刚算完 → 兑现等它的那些线性缩放派生请求
+            # The reference tier just finished → fulfil the linear-scaling derived requests waiting on it
             self._fulfil_pending(job)
-            # 【2026-12-01】记录实测体积 + 可用空间兜底
+            # 【2026-12-01】Record the measured size + the free-space fallback
             if config.RETENTION_ON:
                 self._post_run_storage(job)
         else:
-            # 参考档没算成（失败/取消）→ 等它的派生请求不能一直挂着
+            # The reference tier did not succeed (failed/cancelled) → derived requests waiting on it must not hang
             self._fail_pending(job)
 
     def _export_viz(self, job: Job) -> None:
-        """导出前端 3D 可视化所需的产物。失败不致命。"""
+        """Export the artifacts the front-end 3D visualization needs. Failure is not fatal."""
         art = (job.result or {}).get("artifacts") or {}
         hws = art.get("hws_tif")
         if not hws or not Path(hws).exists():
@@ -1226,7 +1303,8 @@ class JobManager:
             art["grid_stats"] = meta.get("stats")
             job.result["artifacts"] = art
 
-            # 建筑 3D 模型只需导出一次（与风况无关），缓存到 config 目录
+            # The building 3D model needs to be exported only once (independent of
+            # wind conditions); cache it in the config dir
             bld = self.domain_dir / "buildings_3d"
             bmeta = bld.with_suffix(".bld.json")
             if not bmeta.exists():
@@ -1241,20 +1319,22 @@ class JobManager:
 
 
 # ===========================================================================
-# 历史记录索引
+# History index
 #
-# 设计取舍：历史条目**不保存完整风场**。
-# 风力对 URock 是线性缩放的（源码 InitWindField.py:2821 里
-# speedAtCanopyHeight = V_ref × log(...)），所以重现任意历史结果只需
-# 「按风向取预计算库中的场 × (风速/参考风速)」。
-# 因此每条历史只记录参数与统计摘要，100 条合计约几十 KB 而不是 10.5 GB。
+# Design tradeoff: history entries **do not store the full wind field**.
+# Wind forces scale linearly in URock (source InitWindField.py:2821,
+# speedAtCanopyHeight = V_ref × log(...)), so reproducing any historical result
+# only needs "the field from the precompute library for that direction ×
+# (wind_speed / reference_wind_speed)".
+# Each history entry therefore records only parameters and a stats summary;
+# 100 entries total a few tens of KB instead of 10.5 GB.
 # ===========================================================================
 
 HISTORY_MAX = 100
 
 
 class HistoryStore:
-    """历史记录：持久化在 work/history.json，服务重启后可自动重建。"""
+    """History: persisted in work/history.json, rebuilt automatically after a service restart."""
 
     def __init__(self, path: Path, runs_dir: Path):
         self.path = Path(path)
@@ -1263,7 +1343,7 @@ class HistoryStore:
         self._lock = threading.RLock()
         self._load()
 
-    # ------------------------------------------------------------- 读写
+    # ------------------------------------------------------------- read/write
     def _load(self) -> None:
         if self.path.exists():
             try:
@@ -1277,7 +1357,7 @@ class HistoryStore:
         self._rebuild()
 
     def _rebuild(self) -> None:
-        """服务重启后扫描 runs/ 目录重建索引（防止索引丢失）。"""
+        """Rebuild the index by scanning the runs/ dir after a service restart (in case the index is lost)."""
         found = []
         if not self.runs_dir.exists():
             return
@@ -1313,13 +1393,13 @@ class HistoryStore:
             "vertical_res": j.get("vertical_res"),
             "height_cap": j.get("height_cap"),
             "output_height": j.get("output_height"),
-            # 【2026-11-18】风廓线类型：历史列表/恢复要显示（user 的点表不入历史）
+            # 【2026-11-18】Wind profile type: the history list/restore must show it (user point lists are not stored in history)
             "profile_type": j.get("profile_type") or "power",
             "created_at": j.get("created_at"),
             "finished_at": j.get("finished_at"),
             "elapsed_s": j.get("elapsed_s"),
             "run_dir": j.get("run_dir"),
-            # 风速线性缩放派生档的溯源（前端历史列表据此标注"由 10 m/s 缩放"）
+            # Provenance of a wind-speed linearly scaled derived tier (the front-end history list labels it "scaled from 10 m/s")
             "speed_scale": j.get("speed_scale"),
             "derived_from": j.get("derived_from"),
             "stats": {
@@ -1341,7 +1421,7 @@ class HistoryStore:
         except Exception:                                     # noqa: BLE001
             pass
 
-    # ------------------------------------------------------------- 操作
+    # ------------------------------------------------------------- operations
     def add(self, job: "Job") -> None:
         with self._lock:
             entry = self._entry_from_job({
@@ -1363,12 +1443,12 @@ class HistoryStore:
                 "speed_scale": job.speed_scale,
                 "derived_from": job.derived_from,
             })
-            # 同签名去重（重算同一个风况不产生两条历史）
+            # Deduplicate by signature (recomputing the same wind condition does not create two history entries)
             self.items = [x for x in self.items
                           if x.get("job_id") != entry["job_id"]]
             self.items.insert(0, entry)
-            # 【2026-12-01】不再按条数截断：能留多少条由存储预算决定
-            # （storage.Reclaimer 删参考档时整组连带删历史条目）。
+            # 【2026-12-01】No longer truncated by entry count: how many are kept is decided by the storage budget
+            # (when storage.Reclaimer deletes a reference tier it deletes the whole group of history entries).
             self._flush()
 
     def list(self) -> list[dict]:
@@ -1381,7 +1461,7 @@ class HistoryStore:
             self._flush()
 
     def drop(self, job_ids) -> int:
-        """按 job_id 删除历史条目（存储清理用）；返回实际删除条数。"""
+        """Delete history entries by job_id (for storage cleanup); returns the number actually removed."""
         s = {str(j) for j in (job_ids or ()) if j}
         if not s:
             return 0
@@ -1420,7 +1500,7 @@ def get_reclaimer() -> storage.Reclaimer:
 
 
 # ===========================================================================
-# 单例
+# Singleton
 # ===========================================================================
 
 _manager: JobManager | None = None
@@ -1429,7 +1509,7 @@ _manager: JobManager | None = None
 def get_manager() -> JobManager:
     global _manager
     if _manager is None:
-        # 插件目录交给 qgis_env 统一探测（它会处理 %APPDATA% 被重定向等情况）
+        # Plugin dirs are detected centrally by qgis_env (it handles redirected %APPDATA% etc.)
         try:
             from .qgis_env import find_plugin_dirs
             plugin_dirs = find_plugin_dirs()

@@ -1,6 +1,6 @@
-"""构造旧站（UMEP/QGIS 路径）的一次算例 spec，并打印运行命令。
+"""Build the spec for one run through the old site (UMEP/QGIS path) and print the run command.
 
-用法（在 D:\\RuanJian\\deepseekharness 下）：
+Usage (under D:\\RuanJian\\deepseekharness):
     python app\\server\\make_old_spec.py --dir 0 --speed 20 --tag old_n20
 """
 from __future__ import annotations

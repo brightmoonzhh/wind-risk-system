@@ -1,30 +1,30 @@
 /* ===========================================================================
- * 出图工作台（风速图 / 风险区域图）
- * 2026-11-03 第一版：P1 骨架 + P2 等级设置与实时重着色 + 基础导出
+ * Figure workbench (wind speed map / risk zone map)
+ * 2026-11-03 first version: P1 skeleton + P2 level settings with live re-coloring + basic export
  *
- * 数据来源（都已有接口，后端零改动）：
- *   GET /api/results/{id}/grid      Float32 小端、行优先（北→南），NaN = 无数据
- *   GET /api/results/{id}/gridmeta  尺寸/格宽/角点/统计/阵风因子
+ * Data sources (APIs already exist, zero backend changes):
+ *   GET /api/results/{id}/grid      Float32 little-endian, row-major (north→south), NaN = no data
+ *   GET /api/results/{id}/gridmeta  size / cell width / corners / stats / gust factor
  *
- * 坐标体系：纸张毫米（mm）。组件与图面都用 mm 存，换 DPI 时只改缩放系数，
- * 保证 150/300/600 dpi 下位置与比例完全一致。
+ * Coordinate system: paper millimeters (mm). Components and pages are stored in mm; changing DPI only changes the scale factor,
+ * so positions and proportions stay identical at 150/300/600 dpi.
  * ========================================================================= */
 (function () {
   'use strict';
 
   const MM_PER_IN = 25.4;
-  const PAPER = {          // 竖向尺寸（mm）
+  const PAPER = {          // portrait size (mm)
     A5: [148, 210], A4: [210, 297], A3: [297, 420], A2: [420, 594],
     B5: [176, 250], B4: [250, 353], LETTER: [215.9, 279.4],
   };
   const PAPER_NAME = {
     A5: 'A5', A4: 'A4', A3: 'A3', A2: 'A2', B5: 'B5', B4: 'B4', LETTER: 'Letter',
   };
-  const MARGIN_MM = 14;   // 图面内边距
+  const MARGIN_MM = 14;   // page inner margin
 
-  /* ---- 预设配色（按顺序取色，级数不同时线性插值） ----
-   * 2026-11-09 用户要求只留四个，按渐变端点命名：蓝→红 / 绿→红 / 白→黑 / 白→红。
-   * 每套给 6 个中间色，级数变化时线性插值，保证多级也平滑。 */
+  /* ---- Preset palettes (colors taken in order, linearly interpolated when the level count differs) ----
+   * 2026-11-09 user asked to keep only four, named by gradient endpoints: blue→red / green→red / white→black / white→red.
+   * Each set has 6 intermediate colors; interpolation keeps many levels smooth too. */
   const PALETTES = {
     bluered: ['#08306b', '#2171b5', '#6baed6', '#fdae6b', '#e6550d', '#a50f15'],
     greenred: ['#006837', '#31a354', '#a6d96a', '#fee08b', '#f46d43', '#a50026'],
@@ -36,7 +36,7 @@
     whiteblack: '白→黑', whitered: '白→红',
   };
 
-  /* ---------------------------------------------------------------- 状态 */
+  /* ---------------------------------------------------------------- State */
   const F = {
     open: false,
     jobId: null,
@@ -44,38 +44,38 @@
     meta: null,
     values: null,            // Float32Array
     nx: 0, ny: 0,
-    crop: null,                // 有效数据外接框 {r0,r1,c0,c1}（行列号，含端点）
-    raster: null,            // 离屏 canvas（栅格原分辨率）
+    crop: null,                // valid-data bounding box {r0,r1,c0,c1} (row/col index, endpoints included)
+    raster: null,            // offscreen canvas (raster native resolution)
     paper: 'A4',
     orient: 'portrait',
     dpi: 300,
     levels: [],              // [{lo, hi, color}]
-    nodataColor: '#ffffff',  // 默认白（导出时若设成 transparent 则输出透明）
+    nodataColor: '#ffffff',  // white by default (exports transparent if set to transparent)
     nodataTransparent: true,
     palette: 'bluered',
-    components: [],            // 组件（文本框/比例尺/指北针/图例）
-    sel: null,                 // 选中的组件 id
-    drag: null,                // 拖动状态
-    savedRange: null,          // 文本框编辑时的选区快照
-    view: { k: 1, dx: 0, dy: 0 },   // 预览视图：缩放倍数 + 平移（屏幕 px）
-    spaceDown: false,              // 空格键按住 = 平移模式
-    showBuildings: false,          // 是否叠加城市建筑模型
-    showTrees: false,              // 是否叠加倒伏树木点位（2026-11-18）
-    treeR: 0.9,                    // 树点半径（mm，物理尺寸；2026-11-18 可调）
-    treePts: null,                 // 树木点位 [x, y]（crop 像素坐标）
-    treeBox: null,                 // {w, h}：点位所在的 crop 尺寸（绘制时用来缩放）
-    bldRings: null,                // 建筑外环（WGS84）
-    bldPath: null,                 // 建筑矢量路径（crop 像素坐标）
-    bldBox: null,                  // {w, h}：路径所在的 crop 尺寸（绘制时用来缩放）
+    components: [],            // components (text box / scale bar / north arrow / legend)
+    sel: null,                 // selected component id
+    drag: null,                // drag state
+    savedRange: null,          // selection snapshot while editing a text box
+    view: { k: 1, dx: 0, dy: 0 },   // preview view: zoom factor + pan (screen px)
+    spaceDown: false,              // space held down = pan mode
+    showBuildings: false,          // whether to overlay the city building model
+    showTrees: false,              // whether to overlay fallen-tree points (2026-11-18)
+    treeR: 0.9,                    // tree point radius (mm, physical size; adjustable since 2026-11-18)
+    treePts: null,                 // tree points [x, y] (crop pixel coordinates)
+    treeBox: null,                 // {w, h}: crop size the points live in (used for scaling when drawing)
+    bldRings: null,                // building rings (WGS84)
+    bldPath: null,                 // building vector path (crop pixel coordinates)
+    bldBox: null,                  // {w, h}: crop size the path lives in (used for scaling when drawing)
     bldLoading: false,
-    wind: null,                // {dir, speed} 当前任务的风况（用于文件名）
-    bytesPerPx: 0.07,          // PNG 体积经验系数（B/px），导出一次后按实测校准
-    pool: { wind: null, risk: null },  // 各图种独立快照（组件/等级/配色/建筑层/视图）
-    el: {},                  // DOM 引用
-    scale: 1,                // 预览：px / mm
+    wind: null,                // {dir, speed} wind conditions of the current job (used in file names)
+    bytesPerPx: 0.07,          // empirical PNG size factor (B/px), calibrated from the first measured export
+    pool: { wind: null, risk: null },  // per-figure-type snapshot (components / levels / palette / building layer / view)
+    el: {},                  // DOM references
+    scale: 1,                // preview: px / mm
   };
 
-  /* ---------------------------------------------------------------- 工具 */
+  /* ---------------------------------------------------------------- Utils */
   const mm2px = (mm, dpi) => mm / MM_PER_IN * dpi;
 
   function pageSize() {
@@ -90,7 +90,7 @@
       parseInt(s.slice(4, 6), 16) || 0];
   }
 
-  /** 预设配色 → N 个颜色（线性插值取色） */
+  /** Preset palette → N colors (sampled with linear interpolation) */
   function paletteColors(name, n) {
     const stops = PALETTES[name] || PALETTES.bluered;
     const out = [];
@@ -117,7 +117,7 @@
     return mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB';
   }
 
-  /* ------------------------------------------------------------ 页面骨架 */
+  /* ------------------------------------------------------------ Page skeleton */
   function buildUI() {
     if (F.el.root) return;
     const root = document.createElement('div');
@@ -281,14 +281,14 @@
       fmtItalic: root.querySelector('#fg-fmt-italic'),
     };
 
-    // 纸张下拉
+    // paper dropdown
     Object.keys(PAPER).forEach((k) => {
       const o = document.createElement('option');
       o.value = k; o.textContent = PAPER_NAME[k];
       if (k === 'A4') o.selected = true;
       F.el.paper.appendChild(o);
     });
-    // 配色按钮
+    // palette buttons
     Object.keys(PALETTES).forEach((k) => {
       const b = document.createElement('button');
       b.textContent = PALETTE_NAME[k]; b.dataset.pal = k;
@@ -298,7 +298,7 @@
     bindEvents();
   }
 
-  /* ---------------------------------------------------------------- 事件 */
+  /* ---------------------------------------------------------------- Events */
   function bindEvents() {
     const E = F.el;
     E.close.addEventListener('click', close);
@@ -308,19 +308,19 @@
       const next = b.dataset.type;
       if (next === F.type) return;
       [...E.type.children].forEach((x) => x.classList.toggle('on', x === b));
-      // 旧的图种先存一份，新的图种用自己的那份（互不影响）
+      // stash the old figure type first; the new type uses its own snapshot (independent)
       snapshotType(F.type);
       F.type = next;
       const had = !!F.pool[next];
       applyType(next);
-      if (!had) resetLevels();       // 该图种第一次进入：按图种重置等级
+      if (!had) resetLevels();       // first entry into this figure type: reset levels per type
       syncFigUI();
       paintRaster();
       render();
     });
     E.paper.addEventListener('change', () => { F.paper = E.paper.value; layout(); autoFitMap(); updateBadge(); });
     E.orient.addEventListener('change', () => { F.orient = E.orient.value; layout(); autoFitMap(); updateBadge(); });
-    // 2026-11-09：DPI 改成自由输入（50 ~ 2000），不再给预设选项
+    // 2026-11-09: DPI is free input now (50 ~ 2000), preset options dropped
     E.dpi.addEventListener('change', () => {
       let v = parseInt(E.dpi.value, 10);
       if (!isFinite(v)) v = F.dpi;
@@ -344,7 +344,7 @@
       const b = ev.target.closest('button[data-pal]');
       if (!b) return;
       F.palette = b.dataset.pal;
-      // 2026-11-09：点到哪个就高亮哪个（原来只改状态、不更新按钮，永远第一个亮）
+      // 2026-11-09: highlight whichever is clicked (before, only the state changed and the button never updated, so the first stayed lit)
       E.palettes.querySelectorAll('button[data-pal]').forEach((x) => {
         x.classList.toggle('on', x === b);
       });
@@ -354,7 +354,7 @@
     });
     E.nodata.addEventListener('input', () => {
       F.nodataColor = E.nodata.value;
-      // 2026-11-09：选色就自动取消"透明"，否则选了颜色也看不见
+      // 2026-11-09: picking a color auto-clears "transparent", otherwise the chosen color stays invisible
       if (F.nodataTransparent) {
         F.nodataTransparent = false;
         if (E.nodataTrans) E.nodataTrans.checked = false;
@@ -381,7 +381,7 @@
       render();
     });
 
-    // 倒伏树木点位（2026-11-18）：与建筑层同一个懒加载套路，勾选才拉数据
+    // Fallen-tree points (2026-11-18): same lazy-load pattern as the building layer, data is fetched only when checked
     if (E.treeChk) {
       E.treeChk.addEventListener('change', async () => {
         F.showTrees = E.treeChk.checked;
@@ -400,7 +400,7 @@
       });
     }
 
-    // 树点半径（mm）：右侧数值框，边输边刷新；清空/非法时回填默认 0.9
+    // Tree point radius (mm): number box on the right, refreshes while typing; falls back to the default 0.9 when cleared/invalid
     if (E.treeSize) {
       E.treeSize.addEventListener('input', () => {
         const v = parseFloat(E.treeSize.value);
@@ -433,7 +433,7 @@
     E.canvas.addEventListener('wheel', (ev) => {
       ev.preventDefault();
       const r = E.canvas.getBoundingClientRect();
-      const f = Math.exp(-ev.deltaY * 0.0016);     // 滚轮向上 = 放大
+      const f = Math.exp(-ev.deltaY * 0.0016);     // wheel up = zoom in
       zoomAt(ev.clientX - r.left, ev.clientY - r.top, f);
     }, { passive: false });
     E.canvas.addEventListener('pointerdown', onDown);
@@ -441,7 +441,7 @@
     E.canvas.addEventListener('pointerup', onUp);
     E.canvas.addEventListener('pointercancel', onUp);
     E.canvas.addEventListener('dblclick', onDbl);
-    // 浮动字体工具条
+    // floating font toolbar
     E.fmtSize.addEventListener('change', () => {
       const c = F.components.find((x) => x.id === F.editing);
       const v = parseFloat(E.fmtSize.value);
@@ -494,7 +494,7 @@
       if (!F.editing) return;
       rememberSelection();
       const to = ev.relatedTarget;
-      // 点属性条（加粗/颜色/字号）不算离开编辑：否则会先 commit，选区丢失
+      // clicking the property bar (bold/color/size) is not leaving the editor: otherwise it commits first and the selection is lost
       if (to && ((E.props && E.props.contains(to))
                 || (E.fmtbar && E.fmtbar.contains(to)))) return;
       commitEditor();
@@ -505,7 +505,7 @@
     });
     document.addEventListener('keydown', (ev) => {
       if (!F.open) return;
-      if (F.editing) return;                       // 编辑中的按键交给编辑框
+      if (F.editing) return;                       // keystrokes while editing go to the editor
       if (ev.code === 'Space') { F.spaceDown = true; E.canvas.classList.add('panning'); }
       if (ev.key === 'Delete' || ev.key === 'Backspace') {
         if (selComp()) { ev.preventDefault(); removeSel(); }
@@ -520,7 +520,7 @@
     window.addEventListener('resize', () => { if (F.open) layout(); });
   }
 
-  /* ------------------------------------------------------------ 数据载入 */
+  /* ------------------------------------------------------------ Data loading */
   function authHeaders() {
     return (window.LWAuth && window.LWAuth.headers) ? window.LWAuth.headers() : {};
   }
@@ -539,7 +539,7 @@
     layout();
     try {
       if (!F.meta || F.meta.__job !== jobId) await loadGrid(jobId);
-      // 每个图种独立：先清空两边的快照，再按当前图种初始化
+      // independent per figure type: clear both snapshots, then initialize from the current type
       F.pool = { wind: null, risk: null };
       F.components = [];
       applyType(F.type);
@@ -566,7 +566,7 @@
     if (!gr.ok) throw new Error('grid ' + gr.status);
     const buf = await gr.arrayBuffer();
 
-    // 顺带取风况（只用于文件名与图注，失败不影响出图）
+    // also fetch wind conditions (only for file names and captions, a failure does not block export)
     try {
       const jr = await fetch('/api/jobs/' + encodeURIComponent(jobId), { headers: authHeaders() });
       if (jr.ok) {
@@ -585,7 +585,7 @@
     F.crop = computeCrop();
   }
 
-  /** 扫一遍找非 NaN 的外接框（掩膜后外圈全空，不裁会让图面缩在页面中间）。 */
+  /** Scan for the bounding box of non-NaN values (after masking the outer ring is empty; without cropping the map shrinks into the page center). */
   function computeCrop() {
     const v = F.values, nx = F.nx, ny = F.ny;
     if (!v || !nx) return null;
@@ -606,12 +606,12 @@
     return { r0, r1, c0, c1, w: c1 - c0 + 1, h: r1 - r0 + 1 };
   }
 
-  /* ------------------------------------------------------------ 等级模型 */
+  /* ------------------------------------------------------------ Level model */
   function dataMax() {
     const st = (F.meta && F.meta.stats) || {};
     let m = Number(st.hws_max);
     if (!isFinite(m) || m <= 0) {
-      // 兜底：抽样求最大
+      // fallback: sample to find the max
       let mx = 0;
       const v = F.values || [];
       for (let i = 0; i < v.length; i += 97) if (v[i] > mx) mx = v[i];
@@ -620,7 +620,7 @@
     return Math.max(0.5, m);
   }
 
-  /** 数据分位数（抽样，够用且快）：p ∈ (0,1] */
+  /** Data quantile (sampled, good enough and fast): p ∈ (0,1] */
   function quantile(p) {
     const v = F.values;
     if (!v || !v.length) return 1;
@@ -635,16 +635,16 @@
     return buf[Math.min(buf.length - 1, Math.floor(buf.length * p))];
   }
 
-  /** 自动上限：按 99% 分位取，避免"一个孤立极值把整张图压成单色"
-   *  （实测某任务 max 14.8 但 99% 的格子都在 4.7 → 按 max 分级整张图只有一种颜色）。 */
+  /** Automatic upper bound: take the 99% quantile so one isolated extreme cannot flatten the whole map to a single color
+   *  (measured on one job: max 14.8 but 99% of cells at 4.7 → leveling by max leaves the whole map one color). */
   function autoTop() {
     const q = quantile(0.99);
     const m = Math.max(q, 1);
-    return Math.ceil(m * 1.1 * 2) / 2;      // 向上取到 0.5 的整数倍
+    return Math.ceil(m * 1.1 * 2) / 2;      // round up to a multiple of 0.5
   }
 
-  /** 等面积（分位数）分级：每级占比相同，能把结构压出来。
-   *  实测某任务 99% 的格子都 ≈4.7 m/s，等间距分级会糊成一片纯色。 */
+  /** Equal-area (quantile) classification: equal share per level, which brings out structure.
+   *  Measured on one job: 99% of cells at ≈4.7 m/s, equal-interval levels smear into one flat color. */
   function quantileBounds(n) {
     const bs = [0];
     for (let i = 1; i < n; i++) {
@@ -661,11 +661,11 @@
     }));
   }
 
-  /* ---------------- 图种隔离：风速图 / 风险区域图 各自一份状态 ----------------
-   * 2026-11-06 用户反馈：在风速图加图例，切到风险图也有 —— 两图共用了 F.components。
-   * 现在按图种存快照，切换时互换。
-   * 2026-11-06 追加：**纸张/方向/DPI 也各存一份** —— 两图等于两份独立文档，
-   * 只是共用同一个工作台外壳与同一份栅格数据。
+  /* ---------------- Figure-type isolation: wind map / risk zone map each keep their own state ----------------
+   * 2026-11-06 user report: a legend added in the wind map also showed in the risk map — both shared F.components.
+   * Snapshots are now stored per figure type and swapped on switch.
+   * 2026-11-06 addendum: **paper / orientation / DPI are stored separately too** — the two maps are two independent documents,
+   * sharing only the workbench shell and the same raster data.
    */
   const FIG_KEYS = ['components', 'levels', 'palette', 'nodataColor',
     'nodataTransparent', 'showBuildings', 'showTrees', 'treeR', 'view', 'paper', 'orient', 'dpi'];
@@ -683,7 +683,7 @@
     F.pool[t] = snap;
   }
 
-  /** 切到某个图种：有快照就恢复，没有就给一份干净默认 */
+  /** Switch to a figure type: restore its snapshot if present, otherwise give a clean default */
   function applyType(t) {
     const snap = F.pool[t];
     if (snap) {
@@ -705,22 +705,22 @@
     F.sel = null;
     F.drag = null;
     F.editing = null;
-    // 计算结果始终垫底存在
+    // the result is always present at the bottom
     if (!F.components.some((c) => c.type === 'map')) {
       F.components.unshift(defaults('map'));
     }
     const mapComp = F.components.find((c) => c.type === 'map');
     if (mapComp && !snap) fitMapComp(mapComp);
-    // 纸张控件与画布跟着图种走
+    // paper controls and canvas follow the figure type
     if (F.el.paper) F.el.paper.value = F.paper;
     if (F.el.orient) F.el.orient.value = F.orient;
     if (F.el.dpi) F.el.dpi.value = String(F.dpi);
     syncFigUI();
-    layout();            // 重算 F.scale（纸张可能不同）并把视图回到整页居中
-    updateEstimate();    // DPI 变了，尺寸/体积预估要刷
+    layout();            // recompute F.scale (paper may differ) and return the view to a centered full page
+    updateEstimate();    // DPI changed, refresh the size/size estimate
   }
 
-  /** 把当前图种的状态同步到左侧控件（配色高亮、无数据、建筑勾选、等级表） */
+  /** Sync the current figure type's state to the left controls (palette highlight, nodata, building checkbox, level table) */
   function syncFigUI() {
     const E = F.el;
     if (!E.palettes) return;
@@ -732,7 +732,7 @@
     if (E.bldChk) E.bldChk.checked = !!F.showBuildings;
     if (E.treeChk) E.treeChk.checked = !!F.showTrees;
     if (E.treeSize) E.treeSize.value = String(F.treeR);
-    // 等级控件外观跟图种走（快照恢复后也要一致）
+    // level control appearance follows the figure type (must also match after a snapshot restore)
     if (E.count) {
       E.count.value = F.levels.length || (F.type === 'risk' ? 3 : 6);
       E.count.disabled = F.type === 'risk';
@@ -746,7 +746,7 @@
 
   function resetLevels() {
     if (F.type === 'risk') {
-      // 风险：固定 3 级，区间可改（阵风口径，默认 0-8 / 8-13 / >=13）
+      // risk: fixed 3 levels, bounds editable (gust basis, default 0-8 / 8-13 / >=13)
       F.levels = [
         { lo: 0, hi: 8, color: '#2c7bb6' },
         { lo: 8, hi: 13, color: '#ffffbf' },
@@ -767,7 +767,7 @@
   function resizeLevels(n, mode) {
     const cols = paletteColors(F.palette, n);
     if (mode === 'equal') {
-      // 等间距：0 → 99% 分位
+      // equal interval: 0 → 99% quantile
       const top = autoTop();
       const bs = [];
       for (let i = 0; i < n; i++) bs.push(Math.round(top * i / n * 10) / 10);
@@ -818,7 +818,7 @@
         if (F.levels.length <= 2) return;
         const i = +el.dataset.i;
         F.levels.splice(i, 1);
-        // 重连区间，保持连续
+        // relink the bounds so they stay contiguous
         for (let k = 0; k < F.levels.length; k++) {
           F.levels[k].lo = k === 0 ? F.levels[0].lo : F.levels[k - 1].hi;
         }
@@ -829,18 +829,18 @@
     });
   }
 
-  /* ------------------------------------------------------------ 栅格上色 */
+  /* ------------------------------------------------------------ Raster coloring */
   function paintRaster() {
     if (!F.values || !F.nx) return;
     const n = F.nx * F.ny;
     const lv = F.levels;
     const N = lv.length;
 
-    // 风险图的判定值是**阵风**（站点口径 HWS × gust_factor）；风速图用原始 HWS
+    // the risk map classifies by **gust** (station basis HWS × gust_factor); the wind map uses raw HWS
     const mul = F.type === 'risk'
       ? (F.meta && F.meta.gust_factor ? F.meta.gust_factor : 1.5) : 1;
 
-    // 色表：0 = 无数据，1..N = 各级
+    // color table: 0 = no data, 1..N = levels
     const palette = new Uint32Array(N + 1);
     const nd = F.nodataTransparent ? null : hexToRgb(F.nodataColor);
     palette[0] = nd
@@ -851,7 +851,7 @@
       palette[i + 1] = (255 << 24) | (c[2] << 16) | (c[1] << 8) | c[0];
     }
 
-    // 查表：0.02 m/s 一格，最多到 64 m/s
+    // lookup table: one bucket per 0.02 m/s, up to 64 m/s
     const STEP = 0.02, LIM = 64;
     const LUTN = Math.ceil(LIM / STEP) + 2;
     const lut = new Uint8Array(LUTN);
@@ -860,7 +860,7 @@
       const b = isFinite(lv[i].hi) ? Math.floor(lv[i].hi / STEP) : LUTN - 1;
       for (let k = a; k < Math.min(b, LUTN); k++) lut[k] = i + 1;
     }
-    for (let k = Math.floor(LIM / STEP); k < LUTN; k++) lut[k] = N;  // 超上限归最后一级
+    for (let k = Math.floor(LIM / STEP); k < LUTN; k++) lut[k] = N;  // above the upper limit → last level
 
     const crop = F.crop || { r0: 0, c0: 0, w: F.nx, h: F.ny };
     const cv = F.raster || (F.raster = document.createElement('canvas'));
@@ -877,7 +877,7 @@
       for (let c = 0; c < crop.w; c++) {
         const x = v[srow + c] * mul;
         const i = drow + c;
-        if (!(x > 0)) { out[i] = palette[0]; continue; }   // NaN 或 0（建筑内/未解算）
+        if (!(x > 0)) { out[i] = palette[0]; continue; }   // NaN or 0 (inside buildings / not solved)
         let k = (x / STEP) | 0;
         if (k >= LUTN) k = LUTN - 1;
         out[i] = palette[lut[k]];
@@ -888,13 +888,13 @@
     updateEstimate();
   }
 
-  /* ------------------------------------------------------------ 预览绘制 */
+  /* ------------------------------------------------------------ Preview drawing */
   function layout() {
     if (!F.el.stage) return;
     const [pw, ph] = pageSize();
     const box = F.el.stage.getBoundingClientRect();
     const pad = 48;
-    // F.scale = 纸张→屏幕的基准倍率（适应窗口）；F.view.k 是用户的额外缩放
+    // F.scale = base paper→screen factor (fit to window); F.view.k is the user's extra zoom
     F.scale = Math.max(0.2, Math.min((box.width - pad) / pw, (box.height - pad) / ph));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const cv = F.el.canvas;
@@ -902,7 +902,7 @@
     cv.style.height = Math.max(120, box.height) + 'px';
     cv.width = Math.round(Math.max(120, box.width) * dpr);
     cv.height = Math.round(Math.max(120, box.height) * dpr);
-    // 初次/换纸：视图回到"整页居中"
+    // first load / paper change: view returns to a centered full page
     F.view.k = 1;
     F.view.dx = (box.width - pw * F.scale) / 2;
     F.view.dy = (box.height - ph * F.scale) / 2;
@@ -911,16 +911,16 @@
     render();
   }
 
-  /** 纸张毫米 → 画布 CSS 像素（含视图变换） */
+  /** Paper mm → canvas CSS px (including the view transform) */
   function pageToPx(mm) { return mm * F.scale * F.view.k + 0; }
 
-  /** 视图缩放（以画布内某点为中心） */
+  /** Zoom the view around a point inside the canvas */
   function zoomAt(cx, cy, factor) {
     const k0 = F.view.k;
     const k1 = Math.max(0.2, Math.min(40, k0 * factor));
     if (Math.abs(k1 - k0) < 1e-6) return;
     const v = F.view;
-    // 让 (cx, cy) 处的纸面点保持不动
+    // keep the paper point at (cx, cy) fixed
     v.dx = cx - (cx - v.dx) * (k1 / k0);
     v.dy = cy - (cy - v.dy) * (k1 / k0);
     v.k = k1;
@@ -937,12 +937,12 @@
     render();
   }
 
-  /** 把整页画到 ctx（mm 坐标系放大 s 倍） */
+  /** Draw the whole page into ctx (mm coordinate system scaled by s) */
   function drawPage(ctx, s, opts) {
     const [pw, ph] = pageSize();
     if (!(opts && opts.transparentBg)) {
-      // 纸张（白板）：投影 + 白底 + 细描边 + 版心虚线
-      // 2026-11-05 用户反馈：缩放后纸的轮廓没了，不知道该把结果放哪儿。
+      // paper (white board): shadow + white fill + thin outline + text-area dashed line
+      // 2026-11-05 user report: after zooming the paper outline was gone and there was no cue where to put the result.
       ctx.save();
       ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
       ctx.shadowBlur = 18 * s;
@@ -955,21 +955,21 @@
       ctx.strokeStyle = 'rgba(0,0,0,0.30)';
       ctx.lineWidth = Math.max(1, 0.25 * s);
       ctx.strokeRect(0.5, 0.5, pw * s - 1, ph * s - 1);
-      // 版心（页边距）虚线：提示可用范围
+      // text area (page margin) dashed line: hints at the usable range
       ctx.setLineDash([Math.max(3, 2 * s), Math.max(3, 2 * s)]);
       ctx.strokeStyle = 'rgba(0,0,0,0.18)';
       ctx.strokeRect(MARGIN_MM * s, MARGIN_MM * s,
         (pw - MARGIN_MM * 2) * s, (ph - MARGIN_MM * 2) * s);
       ctx.restore();
     }
-    // 计算结果是 type='map' 的组件，跟其它组件一起画（可拖动/缩放）
+    // the result is the type='map' component, drawn along with the others (draggable / resizable)
     drawComponents(ctx, s);
   }
 
-  /* ------------------------------------------------------------ 组件模型
-   * 坐标系：纸张毫米。所有组件用 {x,y,w,h}（mm）存，换 DPI 只改缩放系数。
-   * 支持：文本框 / 比例尺 / 指北针 / 图例；单击选中、拖动移动、8 手柄缩放、
-   *       双击文本框进入编辑、Delete 删除。
+  /* ------------------------------------------------------------ Component model
+   * Coordinate system: paper mm. All components are stored as {x,y,w,h} (mm); changing DPI only changes the scale factor.
+   * Supported: text box / scale bar / north arrow / legend; click to select, drag to move, 8 handles to resize,
+   *       double-click a text box to edit, Delete to remove.
    */
   const FONT = '"Noto Sans SC","Microsoft YaHei","PingFang SC",system-ui,sans-serif';
 
@@ -981,7 +981,7 @@
     return totalM / Math.max(1, mr.w);
   }
 
-  /** 各类组件的默认版位（纸边距内，尽量不压住图面中心） */
+  /** Default placement per component type (inside the page margin, avoiding the map center where possible) */
   function defaults(type) {
     const [pw, ph] = pageSize();
     const M = MARGIN_MM;
@@ -991,7 +991,7 @@
         italic: false, align: 'center' };
     }
     if (type === 'map') {
-      // 计算结果的初始版位：页边距内按栅格纵横比居中
+      // initial placement of the result: centered inside the page margins at the raster aspect ratio
       const crop = F.crop || { w: F.nx || 1, h: F.ny || 1 };
       const ar = crop.w / Math.max(1, crop.h);
       const mw = pw - M * 2, mh = ph - M * 2;
@@ -1009,7 +1009,7 @@
     return { id: newId(), type, x: pw - M - 34, y: M + 6, w: 34, h: 44, showNodata: true };
   }
 
-  /** 把计算结果铺满版心并居中 */
+  /** Fill the text area with the result and center it */
   function fitMapComp(c) {
     const [pw, ph] = pageSize();
     const ar = c.w / Math.max(0.001, c.h);
@@ -1019,7 +1019,7 @@
     c.x = (pw - w) / 2; c.y = (ph - h) / 2; c.w = w; c.h = h;
   }
 
-  /** 换纸张/方向后：用户没手动调整过就自动重新适配，否则保留用户摆位 */
+  /** After a paper/orientation change: refit automatically unless the user moved it manually, otherwise keep the user's placement */
   function autoFitMap() {
     const m = F.components.find((c) => c.type === 'map');
     if (!m || m.userMoved) { render(); return; }
@@ -1027,7 +1027,7 @@
     render();
   }
   function addComponent(type) {
-    if (type === 'map') return;                 // 计算结果只有一个，不重复添加
+    if (type === 'map') return;                 // there is only one result, do not add it twice
     const c = defaults(type);
     let guard = 0;
     while (F.components.some((o) => Math.abs(o.x - c.x) < 3 && Math.abs(o.y - c.y) < 3)
@@ -1045,7 +1045,7 @@
 
   function removeSel() {
     const c = selComp();
-    if (!c || c.type === 'map') return;   // 计算结果不允许删除（Delete 键也走这里）
+    if (!c || c.type === 'map') return;   // the result cannot be deleted (the Delete key goes through here too)
     F.components = F.components.filter((x) => x !== c);
     F.sel = null; syncProps(); render();
   }
@@ -1072,26 +1072,26 @@
     return null;
   }
 
-  /* ------------------------------------------------------------ 组件绘制 */
-  /* ---------------- 城市建筑模型（与计算结果严格对齐） ----------------
-   * 对齐链路：建筑 WGS84 → (col,row) 仿射（由 gridmeta.ctrl 最小二乘拟合）
-   * → 预渲染成 crop 尺寸画布 → drawImage 到 map 组件的矩形里。
+  /* ------------------------------------------------------------ Component drawing */
+  /* ---------------- City building model (strictly aligned with the result) ----------------
+   * alignment chain: building WGS84 → (col,row) affine (least-squares fit from gridmeta.ctrl)
+   * → pre-rendered onto a crop-sized canvas → drawImage into the map component rectangle.
    */
   function fitAffine(ctrl) {
-    // ctrl = {n, lonlat:[[lon,lat],...]}，行优先（vj 外层、ui 内层）
+    // ctrl = {n, lonlat:[[lon,lat],...]}, row-major (vj outer, ui inner)
     const n = ctrl.n, pts = ctrl.lonlat;
     const crop = F.crop || { c0: 0, r0: 0, w: F.nx, h: F.ny };
     const nx = F.nx, ny = F.ny;
-    // (col,row) 用整幅栅格坐标（不是 crop 坐标）
+    // (col,row) use full-raster coordinates (not crop coordinates)
     const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     const bc = [0, 0, 0], br = [0, 0, 0];
     for (let vj = 0; vj < n; vj++) {
       for (let ui = 0; ui < n; ui++) {
         const p = pts[vj * n + ui];
         if (!p) continue;
-        // ★ 2026-11-05 修正：ctrl 控制点覆盖栅格**外边界** [0, nx]/[0, ny]，
-        //   不是 [0, nx-1]。按 nx-1 拟合会把整幅图压缩 1 格（平均偏左上半个格子，
-        //   表现就是"建筑压到计算结果上、要往右下挪一点才对齐"）。
+        // ★ 2026-11-05 fix: the ctrl control points span the raster **outer boundary** [0, nx]/[0, ny],
+        //   not [0, nx-1]. Fitting by nx-1 squeezes the whole map by one cell (half a cell up-left on average,
+        //   seen as "buildings sit on top of the result and need a nudge down-right to align").
         const row = (vj / (n - 1)) * ny;
         const col = (ui / (n - 1)) * nx;
         const v = [1, p[0], p[1]];
@@ -1142,7 +1142,7 @@
     const tf = fitAffine(F.meta.ctrl);
     const crop = F.crop || { r0: 0, c0: 0, w: F.nx, h: F.ny };
 
-    // 一次性建成 Path2D（crop 像素坐标）；之后每帧只 fill/stroke 同一个路径
+    // build the Path2D once (crop pixel coordinates); afterwards each frame only fills/strokes the same path
     const path = new Path2D();
     let drawn = 0;
     for (const b of list) {
@@ -1165,9 +1165,9 @@
       '用时', Math.round(performance.now() - _t0), 'ms');
   }
 
-  /** 倒伏树木点位（2026-11-18）：/static/trees_points.json 是 WGS84 的
-   *  {count, points:[[lon,lat,日期,地址,…],…]}。和建筑层一样用 gridmeta.ctrl
-   *  的最小二乘仿射投到 crop 像素坐标 —— 与风场、建筑同一套变换，保证 0 偏差。 */
+  /** Fallen-tree points (2026-11-18): /static/trees_points.json is WGS84
+   *  {count, points:[[lon,lat,date,address,…],…]}. Like the building layer, it uses the least-squares affine from gridmeta.ctrl
+   *  to project into crop pixel coordinates — the same transform as wind field and buildings, so zero offset. */
   async function buildTreesLayer() {
     const res = await fetch('/static/trees_points.json');
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -1188,7 +1188,7 @@
     console.info('[figure] 树木点位已就绪：', pts.length, '个 /', list.length);
   }
 
-  /** 计算结果（栅格）作为一个可拖动/缩放的组件 */
+  /** The result (raster) as a draggable/resizable component */
   function drawMap(ctx, c, s) {
     if (!F.raster) return;
     const crop = F.crop || { w: F.nx, h: F.ny };
@@ -1197,19 +1197,19 @@
     ctx.drawImage(F.raster, 0, 0, crop.w, crop.h,
       c.x * s, c.y * s, c.w * s, c.h * s);
     if (F.showBuildings && F.bldPath && F.bldBox) {
-      // 矢量建筑叠在栅格上：crop 像素坐标整体缩放到组件矩形，任何 DPI 都清晰
-      const k = (c.w * s) / F.bldBox.w;          // 纵横比保持不变（缩放时已约束）
+      // vector buildings over the raster: crop pixel coordinates scaled to the component rectangle, crisp at any DPI
+      const k = (c.w * s) / F.bldBox.w;          // aspect ratio preserved (constrained while resizing)
       ctx.save();
       ctx.translate(c.x * s, c.y * s);
       ctx.scale(k, k);
-      // 2026-11-05 用户要求：建筑只做纯色块，不要描边
+      // 2026-11-05 user request: buildings as flat solid shapes, no stroke
       ctx.fillStyle = 'rgba(126, 134, 145, 0.88)';
       ctx.fill(F.bldPath);
       ctx.restore();
     }
     if (F.showTrees && F.treePts && F.treeBox) {
-      // 树木点位：半径由右侧数值框给（mm），白描边 0.25 mm；
-      // 都是物理尺寸，预览与导出同样大小，不随纸张/DPI 变
+      // tree points: radius comes from the number box on the right (mm), white stroke 0.25 mm;
+      // all physical sizes, same in preview and export, independent of paper/DPI
       const k = (c.w * s) / F.treeBox.w;
       const ox = c.x * s, oy = c.y * s;
       const wpx = c.w * s, hpx = c.h * s;
@@ -1223,8 +1223,8 @@
         ctx.moveTo(x + r, y);
         ctx.arc(x, y, r, 0, Math.PI * 2);
       }
-      // 2026-11-18 用户指定：**黑框红内**（黑描边 + 红色填充）。
-      // 描边随半径缩放（最细 0.25 mm、约半径的 22%），否则大点上的框会细成一根线
+      // 2026-11-18 user-specified: **black rim, red fill** (black stroke + red fill).
+      // stroke scales with the radius (min 0.25 mm, about 22% of the radius), otherwise the rim on large points turns into a hairline
       const lw = Math.max(0.25, 0.22 * (F.treeR || 0.9));
       ctx.fillStyle = '#ee4b2b';
       ctx.fill();
@@ -1252,9 +1252,9 @@
     return `${c.italic ? 'italic ' : ''}${c.bold ? '700 ' : '400 '}${px}px ${FONT}`;
   }
 
-  /* ---- 富文本 run 模型 ----------------------------------------------------
-   * 每个文本组件持有 runs:[{t, size(mm), color, bold, italic}]；
-   * 没有 runs 的老数据回退到整框样式。绘制时逐个 run 换字体，按行对齐。
+  /* ---- Rich-text run model ----------------------------------------------------
+   * Each text component holds runs:[{t, size(mm), color, bold, italic}];
+   * legacy data without runs falls back to whole-box styling. Drawing switches font per run and aligns by line.
    */
   function rgbToHex(str) {
     const m = String(str).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
@@ -1276,7 +1276,7 @@
       `${Math.max(1, size * s)}px ${FONT}`;
   }
 
-  /** 把 runs 拆成若干"行"，每行是 {items:[{t,run,w}], h, w} */
+  /** Split runs into lines, each line is {items:[{t,run,w}], h, w} */
   function layoutRuns(ctx, c, s) {
     const runs = runsOf(c);
     const lines = [{ items: [], w: 0, h: 0 }];
@@ -1318,7 +1318,7 @@
     ctx.restore();
   }
 
-  /** 比例尺：黑白相间两段，按图面比例自动选整长度 */
+  /** Scale bar: two alternating black/white segments, with a round length picked from the map scale */
   function drawScale(ctx, c, s) {
     const mPerMm = mapMetersPerMm();
     const target = c.w * mPerMm;
@@ -1338,13 +1338,13 @@
     ctx.textAlign = 'left'; ctx.fillText('0', x * s, (y + hMm + 0.8) * s);
     ctx.textAlign = 'center';
     ctx.fillText(String(nice / 2), (x + half) * s, (y + hMm + 0.8) * s);
-    // 末端文字放到条尾右侧，避免和中间刻度挤在一起（实测原来"2500 5000 m"粘连）
+    // The end label goes right of the bar tail to avoid crowding the middle tick (measured: "2500 5000 m" used to run together)
     ctx.textAlign = 'left';
     ctx.fillText(nice + ' m', (x + barMm + 1.4) * s, (y + hMm + 0.8) * s);
     ctx.restore();
   }
 
-  /** 指北针：圆圈 + 箭头 + N */
+  /** North arrow: circle + arrow + N */
   function drawNorth(ctx, c, s) {
     const cx = (c.x + c.w / 2) * s, cy = (c.y + c.h * 0.44) * s;
     const r = Math.min(c.w, c.h * 0.8) / 2 * s;
@@ -1365,7 +1365,7 @@
     ctx.restore();
   }
 
-  /** 图例：阶梯色条 + 每段区间文字，随等级自动重建 */
+  /** Legend: stepped color bar + range label per segment, rebuilt automatically with the levels */
   function drawLegend(ctx, c, s) {
     const lv = F.levels || [];
     const n = lv.length + (c.showNodata ? 1 : 0);
@@ -1403,7 +1403,7 @@
     ctx.restore();
   }
 
-  /* ---- 选中框与手柄（只在预览里画，不进导出） ---- */
+  /* ---- Selection box and handles (drawn in preview only, not in export) ---- */
   function drawSelection(ctx, s) {
     const c = selComp();
     if (!c) return;
@@ -1434,7 +1434,7 @@
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, cv.width, cv.height);
-    // 视图变换：先按 F.scale 画纸面，再整体缩放平移
+    // view transform: draw the paper at F.scale first, then scale and translate the whole thing
     const v = F.view;
     ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.dx, dpr * v.dy);
     drawPage(ctx, F.scale);
@@ -1460,14 +1460,14 @@
     const [pw, ph] = pageSize();
     const w = Math.round(mm2px(pw, F.dpi)), h = Math.round(mm2px(ph, F.dpi));
     const px = w * h;
-    // PNG 经验系数：约 0.28 B/px（大面积纯色压缩率高，纹理多则偏高）
+    // empirical PNG factor: about 0.28 B/px (large flat areas compress well, heavy texture runs higher)
     const bytes = Math.round(px * F.bytesPerPx);
     F.el.px.textContent = `${w} × ${h} px`;
-    // 2026-11-09：用户要求只写文件大小，不要括号里的解释
+    // 2026-11-09: user asked for the file size only, no explanation in parentheses
     F.el.est.textContent = `预计 PNG 约 ${fmtBytes(bytes)}`;
   }
 
-  /* ------------------------------------------------------------ 组件交互 */
+  /* ------------------------------------------------------------ Component interaction */
   function mmPoint(ev) {
     const r = F.el.canvas.getBoundingClientRect();
     const v = F.view;
@@ -1480,7 +1480,7 @@
   function snapMove(c, nx, ny) {
     const [pw, ph] = pageSize();
     const SNAP = 1.6;                       // mm
-    // 页面中心 / 左右上下边距吸附
+    // snap to page center / left, right, top, bottom margins
     if (Math.abs((nx + c.w / 2) - pw / 2) < SNAP) nx = pw / 2 - c.w / 2;
     if (Math.abs((ny + c.h / 2) - ph / 2) < SNAP) ny = ph / 2 - c.h / 2;
     if (Math.abs(nx - MARGIN_MM) < SNAP) nx = MARGIN_MM;
@@ -1492,7 +1492,7 @@
 
   function onDown(ev) {
     if (F.editing) commitEditor();
-    // 平移：中键 / 空格 + 左键
+    // pan: middle button / space + left button
     if (ev.button === 1 || F.spaceDown) {
       F.pan = { x0: ev.clientX, y0: ev.clientY, dx0: F.view.dx, dy0: F.view.dy };
       F.el.canvas.setPointerCapture(ev.pointerId);
@@ -1529,7 +1529,7 @@
     }
     const d = F.drag;
     if (!d) {
-      // 悬停在手柄上时给个提示光标
+      // show a hint cursor when hovering a handle
       const p = mmPoint(ev);
       const cur = selComp();
       const h = cur ? handleAt(cur, p.x, p.y, 5) : null;
@@ -1547,7 +1547,7 @@
       c.x = Math.round(nx * 10) / 10;
       c.y = Math.round(ny * 10) / 10;
     } else if (d.c.type === 'map') {
-      // 计算结果：保持纵横比，锚定对角
+      // the result: keep the aspect ratio, anchor the opposite corner
       const ar = o.w / Math.max(0.001, o.h);
       const MIN = 20;
       let w = o.w, hh = o.h;
@@ -1555,7 +1555,7 @@
       if (d.h.includes('w')) w = o.w - dx;
       if (d.h.includes('s')) hh = o.h + dy;
       if (d.h.includes('n')) hh = o.h - dy;
-      // 以"变化更大"的那一维为准
+      // follow the dimension that changed more
       if (Math.abs(dx) >= Math.abs(dy) && (d.h.includes('e') || d.h.includes('w'))) {
         hh = w / ar;
       } else if (d.h.includes('n') || d.h.includes('s')) {
@@ -1594,8 +1594,8 @@
     if (t && t.type === 'text') openEditor(t);
   }
 
-  /* ---- 文本框就地编辑 ---- */
-  /* ---- 浮动字体工具条：贴着文本框显示（像 Word 的浮动工具栏） ---- */
+  /* ---- In-place text box editing ---- */
+  /* ---- Floating font toolbar: shown attached to the text box (like Word's floating toolbar) ---- */
   function showFmtBar(c) {
     const E = F.el;
     E.fmtSize.value = String(c.size || 6);
@@ -1619,7 +1619,7 @@
     });
   }
 
-  /** 把工具条放在文本框正上方；放不下就放下面；再夹到预览区里 */
+  /** Place the toolbar directly above the text box; below it if it does not fit; then clamp it into the preview area */
   function positionFmtBar(c) {
     const E = F.el;
     if (!E.fmtbar || E.fmtbar.classList.contains('hidden')) return;
@@ -1636,7 +1636,7 @@
     const bh = E.fmtbar.offsetHeight || 34;
     let x = boxX + boxW / 2 - bw / 2;
     let y = boxY - bh - 8;
-    if (y < 6) y = boxY + c.h * k + 8;            // 上面放不下 → 放到下面
+    if (y < 6) y = boxY + c.h * k + 8;            // does not fit above → place below
     x = Math.max(6, Math.min(sr.width - bw - 6, x));
     y = Math.max(6, Math.min(sr.height - bh - 6, y));
     E.fmtbar.style.left = Math.round(x) + 'px';
@@ -1657,7 +1657,7 @@
     ed.style.font = `${c.italic ? 'italic ' : ''}${c.bold ? 700 : 400} ${(c.size || 6) * k}px ${FONT}`;
     ed.style.textAlign = c.align || 'left';
     ed.style.color = c.color || '#111';
-    // 用 run 重建 DOM（每段一个 span，样式内联，便于编辑与回解析）
+    // rebuild the DOM from runs (one span per segment, inline styles, easy to edit and re-parse)
     ed.innerHTML = '';
     for (const r of runsOf(c)) {
       const parts = String(r.t).split('\n');
@@ -1683,7 +1683,7 @@
     sel.removeAllRanges(); sel.addRange(rng);
   }
 
-  /** DOM → runs：用 computedStyle 逐文本节点解析，能正确处理嵌套 span */
+  /** DOM → runs: parse text node by text node via computedStyle, handles nested spans correctly */
   function collectRuns(root, scale) {
     const out = [];
     const walk = (node) => {
@@ -1717,7 +1717,7 @@
       }
     };
     walk(root);
-    // 合并相邻换行、去掉首尾换行
+    // merge adjacent line breaks, drop leading and trailing ones
     const merged = [];
     for (const r of out) {
       if (r.__nl) {
@@ -1744,7 +1744,7 @@
         c.runs = [{ t: '' }];
         c.text = '';
       }
-      // 自动长高
+      // auto-grow height
       const ctx = F.el.canvas.getContext('2d');
       const lines = layoutRuns(ctx, c, 1);
       const need = lines.reduce((a, l) => a + (l.h / 1), 0) + 1;
@@ -1757,7 +1757,7 @@
     syncProps(); render();
   }
 
-  /* ---- 选区格式：把当前选区包成 span，颜色/字号/粗斜体都落到 DOM 上 ---- */
+  /* ---- Selection formatting: wrap the current selection in a span so color/size/bold-italic land in the DOM ---- */
   function rememberSelection() {
     const ed = F.el.editor;
     const sel = window.getSelection();
@@ -1768,7 +1768,7 @@
     F.savedRange = r.cloneRange();
   }
 
-  /** 当前是否有"编辑框内的非空选区"（实时选区优先，其次用快照） */
+  /** Whether there is a non-empty selection inside the editor (live selection first, then the snapshot) */
   function inEditorSelection() {
     const ed = F.el.editor;
     if (!F.editing || !ed || !ed.classList.contains('on')) return false;
@@ -1779,7 +1779,7 @@
     return ed.contains(r.commonAncestorContainer);
   }
 
-  /** 让 window.getSelection() 指向编辑框内的有效选区（必要时恢复快照） */
+  /** Point window.getSelection() at a valid selection inside the editor (restore the snapshot when needed) */
   function ensureSelection() {
     const ed = F.el.editor;
     const sel = window.getSelection();
@@ -1801,7 +1801,7 @@
     try {
       range.surroundContents(span);
     } catch (e) {
-      // 跨节点选区：先 extract 再插入
+      // selection spanning nodes: extract first, then insert
       const frag = range.extractContents();
       span.appendChild(frag);
       range.insertNode(span);
@@ -1819,7 +1819,7 @@
   function formatSelection(kind, value) {
     if (!ensureSelection()) return;
     if (kind === 'bold') {
-      // 用 toggle：已有 700 则改回 400
+      // use toggle: if it is already 700, set it back to 400
       const sel = window.getSelection();
       const node = sel.anchorNode && (sel.anchorNode.nodeType === 3
         ? sel.anchorNode.parentElement : sel.anchorNode);
@@ -1839,13 +1839,13 @@
     F.el.editor.focus();
   }
 
-  /* ---- 选中组件的属性条 ---- */
+  /* ---- Property bar of the selected component ---- */
   function syncProps() {
     const box = F.el.props;
     const c = selComp();
     if (!c) { box.classList.add('hidden'); box.innerHTML = ''; return; }
-    // 2026-11-09 用户要求：计算结果的属性条（"计算结果"文字、适应页面、宽/高）全部去掉，
-    // 它只参与拖动/缩放，没有可调属性。
+    // 2026-11-09 user request: drop the whole property bar of the result ("result" label, fit to page, width/height),
+    // it only takes part in dragging/resizing and has no adjustable properties.
     if (c.type === 'map') { box.classList.add('hidden'); box.innerHTML = ''; return; }
     box.classList.remove('hidden');
 
@@ -1854,7 +1854,7 @@
       <input type="number" data-k="${key}" value="${c[key]}" min="${min}" max="${max}" step="${step || 0.5}">`;
 
     let html = '';
-    // 文本的字号/颜色/粗斜体/对齐已挪到"贴着文本框"的浮动工具条，这里只留版式
+    // text size/color/bold-italic/align moved to the floating toolbar attached to the text box, only layout stays here
     if (c.type === 'text') {
       html += `<span style="font-size:11px;color:var(--muted)">双击文字可编辑</span>`;
     }
@@ -1893,7 +1893,7 @@
         const k = el.dataset.b;
         if (inEditorSelection()) { formatSelection(k); return; }
         c[k] = !c[k];
-        // 整框改：同步刷掉 run 上的同名覆盖
+        // whole-box change: clear the same-name overrides on the runs
         (c.runs || []).forEach((r) => { delete r[k]; });
         syncProps(); render();
       });
@@ -1912,15 +1912,15 @@
       });
     }
     const delBtn = box.querySelector('button[data-del]');
-    if (delBtn) delBtn.addEventListener('click', removeSel);   // 地图组件没有删除按钮
+    if (delBtn) delBtn.addEventListener('click', removeSel);   // the map component has no delete button
   }
 
-  /* ---------------------------------------------------------------- 导出 */
+  /* ---------------------------------------------------------------- Export */
   async function exportPng() {
     if (!F.raster) return;
     const [pw, ph] = pageSize();
     const w = Math.round(mm2px(pw, F.dpi)), h = Math.round(mm2px(ph, F.dpi));
-    // DPI 现在可以自由输入到 2000，超大画布会吃满内存 —— 先提示再导
+    // DPI can be freely entered up to 2000 now; a huge canvas eats all the memory — warn first, then export
     const pxTotal = w * h;
     const MAX_SAFE = 150e6;
     if (pxTotal > MAX_SAFE) {
@@ -1952,9 +1952,9 @@
       a.download = name;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-      // 用实测校准预估系数（同一张图后续估算就准了）
+      // calibrate the estimate factor from the measurement (later estimates for the same map are accurate)
       F.bytesPerPx = Math.max(0.01, blob.size / (w * h));
-      // 2026-11-09：与预估文案一致，只报实际大小，不附解释
+      // 2026-11-09: consistent with the estimate text, report the actual size only, no explanation
       F.el.est.textContent = `已导出 ${fmtBytes(blob.size)}`;
     } catch (e) {
       alert('导出失败：' + e.message);
@@ -1968,10 +1968,10 @@
     F.el.root.classList.remove('open');
   }
 
-  /* ---------------------------------------------------------------- 装配 */
+  /* ---------------------------------------------------------------- Wiring */
   window.LWFigure = {
     open,
-    /** 调试/自检用：拿到内部状态与一段数值采样 */
+    /** For debugging/self-check: expose internal state plus a numeric sample */
     __dbg: () => ({
       jobId: F.jobId, nx: F.nx, ny: F.ny, levels: F.levels,
       dpi: F.dpi, paper: F.paper, scale: F.scale,

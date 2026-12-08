@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 交付包自检（在服务器上对解压后的包跑一遍）
+# Delivery package self-check (run once on the server against the unpacked package)
 set -uo pipefail
 PKG=${1:-/opt/liwan/_dist/liwan-wind-v1.0-20261029}
 cd "$PKG" || { echo "包目录不存在"; exit 2; }

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 依赖体检：确认"不改代码就能跑"所需的一切都在
+# Dependency check: confirm everything needed to "run without changing the code" is present
 #   bash check_env.sh [--venv /path/to/venv] [--engine /path/to/engine] \
 #                     [--root /opt/liwan] [--offline]
 #
-# 检查项：Python 3.12、15 个 Python 包、JDK 17、H2GIS jar、引擎脚本、
-#         主机名可解析（H2GIS AUTO_SERVER 依赖）、建筑数据、Host 白名单是否含本机名。
+# Checks: Python 3.12, 15 Python packages, JDK 17, H2GIS jar, engine scripts,
+#         hostname resolvable (required by H2GIS AUTO_SERVER), building data, Host allowlist contains the local name.
 set -uo pipefail
 VENV=${VENV:-/opt/liwan/venv}
 ENGINE=${ENGINE:-/opt/liwan-engine}

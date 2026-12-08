@@ -1,25 +1,28 @@
-"""运行时把 URock 求解器的迭代上限降下来（**不改插件文件**），用于"迭代轮数敏感性"实验。
+"""Lower the URock solver's iteration cap at runtime (**without changing plugin files**), for 'iteration-count sensitivity' experiments.
 
-为什么要做这件事
+Why this is done
 ----------------
-求解器的停止判据是 ``eps < THRESHOLD_ITERATIONS``（1e-4），但实测 500 轮跑完时
-eps 仍有 **0.0025–0.0039**（从未收敛）→ 也就是说**每次都是跑满 500 轮的硬上限**，
-这一块实测要 13 分钟（120° 档 787 s）。
+The solver's stopping criterion is ``eps < THRESHOLD_ITERATIONS`` (1e-4), but measured
+after a full 500-iteration run eps is still **0.0025–0.0039** (never converged) → that is,
+**every run always runs into the hard cap of 500 iterations**, and this block takes
+13 minutes in measurement (787 s for the 120° tier).
 
-插件的迭代上限是**参数一路传下来**的：
+The plugin's iteration cap is **passed all the way down as a parameter**:
 
-    urock_processing_algorithm_dep.processAlgorithm   # 读本模块的 MAX_ITERATIONS
+    urock_processing_algorithm_dep.processAlgorithm   # reads MAX_ITERATIONS from this module
       → MainCalculation.mainCalculation(maxIterations=...)
         → WindSolver.solver(maxIterations=...)        # for N in range(maxIterations)
 
-这些模块在**调用时**读各自的模块级全局量，所以只要把 ``MAX_ITERATIONS`` 改掉就生效；
-而插件模块是惰性导入的（provider 按需 import），因此这里用一个后台轮询线程反复扫
-``sys.modules``，模块一出现就立刻改写。
+These modules read their own module-level globals **at call time**, so changing
+``MAX_ITERATIONS`` alone takes effect; and plugin modules are imported lazily (the
+provider imports them on demand), so a background polling thread repeatedly scans
+``sys.modules`` here and rewrites a module the moment it appears.
 
-开关
-----
-环境变量 ``LW_SOLVER_ITERS``：留空或 0 = **完全不接管**（行为与原来一致）；
-设成 250 之类的整数 = 把上限降到该值（日志里会打印 ``Iteration N (max 250)`` 以验证生效）。
+Switch
+------
+Environment variable ``LW_SOLVER_ITERS``: empty or 0 = **take no control at all**
+(behaviour the same as before); set to an integer such as 250 = lower the cap to that
+value (the log prints ``Iteration N (max 250)`` to confirm it took effect).
 """
 
 from __future__ import annotations
@@ -34,13 +37,13 @@ _state: dict = {"limit": 0, "patched": [], "thread": None}
 
 
 def _sweep(limit: int) -> list[str]:
-    """把 URock 各模块的 MAX_ITERATIONS（以及 solver 的默认参数）改成 limit。"""
+    """Set MAX_ITERATIONS (and the solver's default argument) of each URock module to limit."""
     hits: list[str] = []
     for name, mod in list(sys.modules.items()):
         if mod is None:
             continue
         path = getattr(mod, "__file__", None) or ""
-        if "URock" not in path:                     # 只看 URock 插件自己的模块
+        if "URock" not in path:                     # only the URock plugin's own modules
             continue
         cur = getattr(mod, "MAX_ITERATIONS", None)
         if cur is not None and cur != limit:
@@ -50,13 +53,14 @@ def _sweep(limit: int) -> list[str]:
             except Exception:                       # noqa: BLE001
                 pass
         fn = getattr(mod, "solver", None)
-        # ① 替换函数对象本身：插件是 `WindSolver.solver(...)` 属性查找，
-        #    替换后必然生效（实测：只改 MAX_ITERATIONS 全局量**不生效** ——
-        #    调用链在定义时就绑定了 500）。
+        # ① Replace the function object itself: the plugin does a `WindSolver.solver(...)`
+        #    attribute lookup, so the replacement invariably takes effect (measured:
+        #    changing only the MAX_ITERATIONS global **does not take effect** — the
+        #    call chain binds 500 at definition time).
         if callable(fn) and getattr(fn, "_lw_iter_limit", None) != limit:
             def _make(orig, lim):
                 def wrapper(*a, **kw):
-                    kw["maxIterations"] = lim          # 强制覆盖调用方传的值
+                    kw["maxIterations"] = lim          # force-override the caller's value
                     return orig(*a, **kw)
                 wrapper._lw_iter_limit = lim
                 wrapper.__wrapped__ = orig
@@ -66,7 +70,7 @@ def _sweep(limit: int) -> list[str]:
                 hits.append(f"{name}.solver(forced)")
             except Exception:                       # noqa: BLE001
                 pass
-        # ② 顺手把 solver 的默认参数也改掉（对有别的调用路径的情况兜底）
+        # ② Also patch the solver's default arguments (fallback in case other call paths exist)
         defaults = getattr(getattr(mod, "solver", None), "__defaults__", None)
         if (defaults and len(defaults) >= 2 and defaults[0] != limit
                 and getattr(mod.solver, "__wrapped__", None) is not None):
@@ -79,7 +83,7 @@ def _sweep(limit: int) -> list[str]:
 
 def install(limit: int | None = None, poll_seconds: float = 2.0,
             timeout_minutes: float = 90.0) -> dict:
-    """按需接管求解器迭代上限；返回一份可直接打印的摘要。"""
+    """Take over the solver iteration cap on demand; returns a summary that can be printed directly."""
     limit = int(limit or os.environ.get("LW_SOLVER_ITERS") or 0)
     if limit <= 0:
         return {"enabled": False}

@@ -1,18 +1,18 @@
 /* =============================================================================
- * WebGL 渲染后端（P2）
+ * WebGL rendering backend (P2)
  *
- * ① 风场：CPU 按现有色带上色成 RGBA 纹理 → 一个四边形（四角用 vp.project 算，逐帧仅 4 次）
- * ② 建筑：预烘焙瓦片（.lwgeo）→ 静态缓冲，一次矩阵把 mercator 米映射到屏幕
- * ③ 树木：gl.POINTS（屏幕坐标由 CPU 投影）
+ * ① Wind field: CPU colors it into an RGBA texture using the existing ramp → one quad (corners computed with vp.project, only 4 per frame)
+ * ② Buildings: prebaked tiles (.lwgeo) → static buffers, one matrix maps mercator meters to screen
+ * ③ Trees: gl.POINTS (screen coords projected on the CPU)
  *
- * 与 Canvas2D 版使用**同一套投影**（rotate(bearing) + y×cos(pitch)），可逐像素对比。
- * 接口同 renderer.js：frame(ctx, vp, rect, state) → {cells, buildings, trees, ms}
+ * Uses the **same projection** as the Canvas2D version (rotate(bearing) + y×cos(pitch)), so the two are pixel-comparable.
+ * API same as renderer.js: frame(ctx, vp, rect, state) → {cells, buildings, trees, ms}
  * ========================================================================== */
 (function () {
   'use strict';
 
   var TILE_Z = 16;
-  var MAX_TILES = 64;           // P3：单帧 draw call 预算（64 个瓦片批次）
+  var MAX_TILES = 64;           // P3: per-frame draw call budget (64 tile batches)
 
   function mercY(lat) {
     var r = lat * Math.PI / 180.0;
@@ -21,13 +21,13 @@
 
   function create(opts) {
     opts = opts || {};
-    window.__glOpts = Object.keys(opts);      // 调试：确认 onLost 是否传进来
+    window.__glOpts = Object.keys(opts);      // debug: confirm whether onLost is passed in
     var gl = null, cv = null, host = null, progs = {};
     var tileCache = {}, manifest = null, manifestLoading = false;
-    // ---- P3：瓦片调度（LRU + 并发上限 + 绘制预算 + 每瓦片 LOD）
-    var lru = [];                 // 最近使用在末尾
+    // ---- P3: tile scheduling (LRU + concurrency cap + draw budget + per-tile LOD)
+    var lru = [];                 // most recently used at the end
     var inflight = 0, MAX_INFLIGHT = 6;
-    var MAX_CACHED = 480;         // GPU 缓冲上限（超过就淘汰最久未用的）
+    var MAX_CACHED = 480;         // GPU buffer cap (evict the least recently used ones when exceeded)
     var queue = [];
     var tileStats = { visible: 0, drawn: 0, loaded: 0, pending: 0 };
     var statusShown = 0;
@@ -35,7 +35,7 @@
     var treeBuf = null, treeSrc = null;
     var dpr = 1, W = 1, H = 1, err = '';
     var ctxLostDone = false;
-    var stRef = null;             // 最近一帧的 state，用于"瓦片到货后主动重绘"
+    var stRef = null;             // state of the latest frame, used to "redraw once a tile arrives"
 
     function compile(vsSrc, fsSrc) {
       var vs = gl.createShader(gl.VERTEX_SHADER);
@@ -63,11 +63,11 @@
       return o;
     }
 
-    /* ---------------------------------------------------------- 建筑着色器 */
+    /* ---------------------------------------------------------- building shader */
     var MAT_VS = [
-      'attribute vec3 aPos;',            // 瓦片本地 mercator 米（int16 ×0.1）
+      'attribute vec3 aPos;',            // tile-local mercator meters (int16 ×0.1)
       'attribute vec3 aCol;',
-      'uniform vec2 uOrigin;',           // 瓦片原点（世界像素，x 向右 / y 向下，相对中心）
+      'uniform vec2 uOrigin;',           // tile origin (world pixels, x right / y down, relative to center)
       'uniform float uK;',
       'uniform mat2 uA;',
       'uniform vec2 uScale;',
@@ -87,9 +87,9 @@
       'void main(){ gl_FragColor = vec4(vCol, 1.0); }'
     ].join('\n');
 
-    /* ---------------------------------------------------------- 风场着色器 */
+    /* ---------------------------------------------------------- wind field shader */
     var WIND_VS = [
-      'attribute vec2 aPos;',            // 屏幕像素（相对画布中心）
+      'attribute vec2 aPos;',            // screen pixels (relative to canvas center)
       'attribute vec2 aUV;',
       'uniform vec2 uScale;',
       'varying vec2 vUV;',
@@ -109,9 +109,9 @@
       '}'
     ].join('\n');
 
-    /* ---------------------------------------------------------- 点着色器 */
+    /* ---------------------------------------------------------- point shader */
     var PT_VS = [
-      'attribute vec2 aPos;',            // 屏幕像素（相对中心）
+      'attribute vec2 aPos;',            // screen pixels (relative to center)
       'uniform vec2 uScale;',
       'uniform float uSize;',
       'void main(){',
@@ -136,12 +136,13 @@
       cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;'
         + 'z-index:41;pointer-events:none;';
       host.appendChild(cv);
-      // alpha:true + 清成全透明 —— 有底图时高德的画布才能透出来（无底图时宿主背景透出来，效果同 Canvas2D）
+      // alpha:true + clear to fully transparent — only then can the AMap canvas show through when a basemap
+      // exists (with no basemap the host background shows through, same effect as Canvas2D)
       var opts = { alpha: true, antialias: true, depth: false,
                    premultipliedAlpha: false };
       gl = cv.getContext('webgl2', opts) || cv.getContext('webgl', opts);
       if (!gl) throw new Error('WebGL 上下文创建失败');
-      // 上下文丢失（驱动重置 / 显存不足）：通知上层切回 canvas2d，别让画面冻住
+      // context lost (driver reset / out of VRAM): tell the caller to fall back to canvas2d, don't let the picture freeze
       cv.addEventListener('webglcontextlost', function (e) {
         e.preventDefault();
         err = 'context-lost';
@@ -205,7 +206,7 @@
       c = tileCache[k] = { ok: false };
       touchTile(k);
       if (inflight < MAX_INFLIGHT) startTile(t, k, c);
-      else queue.push([t, k, c]);      // 并发已满 → 排队，等前面的完成
+      else queue.push([t, k, c]);      // concurrency full → queue and wait for the earlier ones to finish
       return c;
     }
 
@@ -264,12 +265,13 @@
           inflight--;
           evictTiles();
           pumpQueue();
-          // 关键：地图只在交互时重绘，异步到货的瓦片必须主动请求一帧，否则永远画不上
+          // critical: the map only redraws on interaction, so asynchronously arrived tiles must
+          // explicitly request a frame, otherwise they never get painted
           if (stRef && stRef.requestDraw) stRef.requestDraw();
         });
     }
 
-    /* ---------------------------------------------------------------- 风场 */
+    /* ---------------------------------------------------------------- wind field */
     function buildWindTexture(st) {
       var data = st.gridData, meta = st.gridMeta;
       if (!data || !meta || !st.palette || !st.palette.strs) return null;
@@ -282,7 +284,7 @@
       var g = st.gustFactor || 1;
       for (var i = 0; i < w * h; i++) {
         var v = data[i];
-        if (!isFinite(v)) continue;                    // alpha 留 0
+        if (!isFinite(v)) continue;                    // leave alpha at 0
         var k = Math.round(v * g / mx * 255);
         k = k < 0 ? 0 : (k > 255 ? 255 : k);
         var s = strs[k] || '#2c7bb6';
@@ -316,7 +318,7 @@
       if (!st.showWind || !st.gridMeta) return 0;
       if (!buildWindTexture(st)) return 0;
       var meta = st.gridMeta;
-      // 四角用 vp.project 直接算屏幕坐标，避免再推一套矩阵
+      // compute the four corners' screen coords directly with vp.project, avoiding deriving a second matrix
       var nw = vp.project(meta.west, meta.north);
       var ne = vp.project(meta.east, meta.north);
       var sw = vp.project(meta.west, meta.south);
@@ -345,7 +347,7 @@
       return st.gridMeta.stats ? (st.gridMeta.stats.n_cells_valid || 0) : 0;
     }
 
-    /* ---------------------------------------------------------------- 树点 */
+    /* ---------------------------------------------------------------- tree points */
     function drawTrees(st, vp, rect) {
       if (!st.showTrees || !st.trees || !st.trees.length) return 0;
       if (treeSrc !== st.trees) { treeSrc = st.trees; treeBuf = null; }
@@ -368,12 +370,12 @@
       return n;
     }
 
-    /* ---------------------------------------------------------------- 建筑 */
-    /* 瓦片选择（P3）
-     *   ① 屏幕误差选 LOD：瓦片在屏幕上占多少像素决定精度档
-     *      tilePx = 256 × 2^(zoom-16)；≥220 → L0，≥80 → L1，否则 L2
-     *   ② 绘制预算：按"离屏幕中心近"优先，最多 MAX_TILES 个 draw call
-     *   ③ 预算内再按远→近排序（画家算法，避免叠加顺序错乱）
+    /* ---------------------------------------------------------------- buildings */
+    /* Tile selection (P3)
+     *   ① Pick LOD by screen error: how many pixels a tile covers on screen decides the precision level
+     *      tilePx = 256 × 2^(zoom-16); ≥220 → L0, ≥80 → L1, otherwise L2
+     *   ② Draw budget: prefer the ones "closest to screen center", at most MAX_TILES draw calls
+     *   ③ Within the budget sort far→near (painter's algorithm, to avoid wrong stacking order)
      */
     function visibleTiles(vp) {
       if (!manifest) return [];
@@ -390,12 +392,12 @@
         out.push(t);
       }
       tileStats.visible = out.length;
-      out.sort(function (a, b2) { return a._d - b2._d; });      // 近 → 远（挑重要的）
-      // 视野越广，单瓦片越便宜：低缩放下放宽预算，避免全城视野出现"边框空洞"
+      out.sort(function (a, b2) { return a._d - b2._d; });      // near → far (pick the important ones)
+      // the wider the view, the cheaper each tile: relax the budget at low zoom to avoid "edge holes" in a whole-city view
       var budget = window.__glMaxTiles
         || (vp.zoom < 13 ? 240 : (vp.zoom < 15 ? 96 : MAX_TILES));
       if (out.length > budget) out = out.slice(0, budget);
-      out.sort(function (a, b2) { return b2._d - a._d; });      // 远 → 近（画）
+      out.sort(function (a, b2) { return b2._d - a._d; });      // far → near (draw)
       return out;
     }
 
@@ -424,7 +426,7 @@
         gl.vertexAttribPointer(progs.matA.aPos, 3, gl.SHORT, false, 10, 0);
         gl.enableVertexAttribArray(progs.matA.aCol);
         gl.vertexAttribPointer(progs.matA.aCol, 3, gl.UNSIGNED_BYTE, true, 10, 6);
-        // 瓦片原点：世界像素（y 向下），相对画布中心
+        // tile origin: world pixels (y down), relative to the canvas center
         var ox = c.ox * k - cX;
         var oy = -(c.oy * k) - cY;
         gl.uniform2f(progs.matU.uOrigin, ox, oy);
@@ -442,8 +444,9 @@
 
     var bgCache = null, bgKey = '';
     function bgColor() {
-      // 宿主的背景取决于祖先的 class（无底图模式 #map-wrap 会加 .no-basemap 变白），
-      // 而那个 class 是登录后才加的 → 必须按 class 失效，不能永久缓存。
+      // The host's background depends on the ancestors' class (in no-basemap mode #map-wrap gets
+      // .no-basemap and turns white), and that class is added only after login → it must be
+      // invalidated by class, not cached forever.
       var key = (host && host.parentElement ? host.parentElement.className : '') + '|'
               + (document.body ? document.body.className : '');
       if (bgCache && key === bgKey) return bgCache;
@@ -460,14 +463,14 @@
           }
           el = el.parentElement;
         }
-      } catch (e) { /* 默认白底 */ }
+      } catch (e) { /* default white background */ }
       return bgCache;
     }
 
-    /* ---------------------------------------------------------------- 帧 */
+    /* ---------------------------------------------------------------- frame */
     function frame(ctx, vp, rect, st) {
       stRef = st;
-      // 兜底：事件不一定总被派发（驱动重置/合成器回收），每帧主动查一次
+      // fallback: events are not always dispatched (driver reset / compositor reclaim), so poll once per frame
       if (gl && gl.isContextLost() && !ctxLostDone) {
         ctxLostDone = true;
         err = 'context-lost';
@@ -481,7 +484,8 @@
       if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
       gl.viewport(0, 0, W, H);
       var bg = bgColor();
-      // 有底图（高德）时必须全透明，否则 GL 画布会把底图整块盖住；无底图时宿主背景透出来
+      // with a basemap (AMap) it must be fully transparent, otherwise the GL canvas covers the whole
+      // basemap; with no basemap the host background shows through
       var opaque = !st.hasBasemap;
       gl.clearColor(bg[0], bg[1], bg[2], opaque ? 1 : 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -489,10 +493,10 @@
       var s = vp.scale();
       var k = s / (2 * Math.PI * 6378137.0);
       var cX = s * ((vp.center[0] + 180) / 360);
-      var cY = -mercY(vp.center[1]) * k;          // 屏幕 y 向下
+      var cY = -mercY(vp.center[1]) * k;          // screen y points down
       var ps = vp.pitchScale || 1, rot = vp.rot || 0;
       var c = Math.cos(rot), sn = Math.sin(rot);
-      // p = A * w, w=(x右,y下)；A 的 y 行带 pitchScale
+      // p = A * w, w=(x right, y down); A's y row carries pitchScale
       var A = new Float32Array([c, ps * sn, -sn, ps * c]);
       var uScale = new Float32Array([2 / rect.width, 2 / rect.height]);
       var exag = (st.lod && st.lod.exag) || 1;
@@ -513,7 +517,7 @@
       var nt = drawTrees(st, vp, rect);
       var t3 = performance.now();
 
-      // 首屏加载进度（只报前几次，避免每帧都刷 DOM）
+      // first-screen load progress (report only the first few times, to avoid touching the DOM every frame)
       if (tileStats.pending > 0 && statusShown < 3 && st.onStatus) {
         statusShown++;
         st.onStatus('建筑瓦片加载 ' + tileStats.loaded + '/' +

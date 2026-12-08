@@ -1,33 +1,34 @@
 /* =========================================================================
- * 坐标系转换：WGS84 ⇄ GCJ-02
+ * Coordinate conversion: WGS84 ⇄ GCJ-02
  *
- * 为什么必须做这个转换
+ * Why this conversion is required
  * --------------------
- * 高德地图的瓦片是 **GCJ-02（火星坐标）**，而 URock 的计算结果与大多数
- * 公开地理数据是 **WGS84**。两者在荔湾相差 **50–100 米**。
+ * AMap tiles are **GCJ-02 (Mars coordinates)**, while URock results and most
+ * public geographic data are **WGS84**. In Liwan the two differ by **50–100 meters**.
  *
- * 如果直接把 WGS84 的风场格子叠到高德底图上，会整体偏移上百米 ——
- * 图看起来很正常，但位置是错的。这是本项目最容易造成"看起来对、其实错"
- * 的问题，所以单独成模块并附自测。
+ * Overlaying WGS84 wind grid cells directly on the AMap basemap shifts everything by
+ * hundreds of meters — the map looks perfectly normal, but the positions are wrong.
+ * This is the easiest way in this project to get "looks right, actually wrong",
+ * so it is a separate module with an attached self-test.
  *
- * 建筑矢量本身来自高德，已经是 GCJ-02，无需转换。
+ * The building vectors themselves come from AMap and are already GCJ-02, so no conversion is needed.
  *
- * 算法
+ * Algorithm
  * ----
- * 标准 GCJ-02 偏移算法（公开实现）：
- *   1. 用多项式近似计算"偏移量"，得到一个中间坐标
- *   2. WGS84 → GCJ-02 需要一次迭代反解（因为正向有偏移、反向没有闭式解）
- * 精度约 1e-6 度（< 0.2 m），远优于 15 m 的网格尺度。
+ * Standard GCJ-02 offset algorithm (public implementation):
+ *   1. Approximate the "offset" with polynomials to get an intermediate coordinate
+ *   2. WGS84 → GCJ-02 needs one iterative inverse solve (the forward direction has an offset, the reverse has no closed form)
+ * Accuracy is about 1e-6 degrees (< 0.2 m), far better than the 15 m grid scale.
  * ========================================================================= */
 
 'use strict';
 
 const GCJ = (function () {
   const PI = Math.PI;
-  const A = 6378245.0;              // 克拉索夫斯基椭球长半轴
-  const EE = 0.00669342162296594323; // 偏心率平方
+  const A = 6378245.0;              // Krasovsky ellipsoid semi-major axis
+  const EE = 0.00669342162296594323; // eccentricity squared
 
-  // 中国大致范围之外不做偏移（境外数据不应被转换）
+  // no offset outside the rough extent of China (foreign data must not be converted)
   function outOfChina(lon, lat) {
     return !(lon > 73.66 && lon < 135.05 && lat > 3.86 && lat < 53.55);
   }
@@ -69,7 +70,7 @@ const GCJ = (function () {
     return [lon + dLon, lat + dLat];
   }
 
-  /** GCJ-02 → WGS84（迭代反解，3 次足够收敛到 1e-9 度） */
+  /** GCJ-02 → WGS84 (iterative inverse solve, 3 passes suffice to converge to 1e-9 degrees) */
   function gcj02ToWgs84(lon, lat) {
     if (outOfChina(lon, lat)) return [lon, lat];
     let wLon = lon, wLat = lat;
@@ -81,7 +82,7 @@ const GCJ = (function () {
     return [wLon, wLat];
   }
 
-  /** 把一个 [[south,west],[north,east]] 范围从 WGS84 转到 GCJ-02 */
+  /** Convert a [[south,west],[north,east]] extent from WGS84 to GCJ-02 */
   function boundsWgs84ToGcj02(bounds) {
     const [[s, w], [n, e]] = bounds;
     const [gw, gs] = wgs84ToGcj02(w, s);
@@ -89,7 +90,7 @@ const GCJ = (function () {
     return [[gs, gw], [gn, ge]];
   }
 
-  /** 偏移量诊断（单位：米），用于自测与文档 */
+  /** Offset diagnostic (in meters), used for the self-test and docs */
   function offsetMeters(lon, lat) {
     const [glon, glat] = wgs84ToGcj02(lon, lat);
     const mLat = 111320.0;
@@ -101,13 +102,13 @@ const GCJ = (function () {
            offsetMeters, outOfChina };
 })();
 
-/* ------------------------------------------------------------------ 自测 */
+/* ------------------------------------------------------------------ self-test */
 (function selfTest() {
   const cases = [
-    [113.23, 23.12],    // 荔湾
-    [113.243038, 23.124943],  // 荔湾区政府一带
-    [116.397, 39.909],  // 北京（应也有偏移）
-    [0, 0],             // 境外，不应偏移
+    [113.23, 23.12],    // Liwan
+    [113.243038, 23.124943],  // around Liwan District government
+    [116.397, 39.909],  // Beijing (should be offset too)
+    [0, 0],             // outside China, must not be offset
   ];
   let ok = true;
 
@@ -121,7 +122,7 @@ const GCJ = (function () {
       ok = false;
     }
   }
-  // 境外不应偏移
+  // must not be offset outside China
   const [zl, za] = GCJ.wgs84ToGcj02(0, 0);
   if (zl !== 0 || za !== 0) {
     console.error('[GCJ] 境外坐标被错误偏移');

@@ -1,4 +1,4 @@
-/* 荔湾区大风风险图 · 样式（3D 版） */
+/* Liwan District wind hazard map · styles (3D version) */
 
 :root {
   --bg: #0f1720;
@@ -12,7 +12,7 @@
   --ok: #38c172;
   --warn: #f0a52b;
   --danger: #e3342f;
-  --tree: #ee4b2b;          /* 历史树木倒伏点位（与 map3d 里的 TREE_COLOR 一致） */
+  --tree: #ee4b2b;          /* historical fallen-tree points (matches TREE_COLOR in map3d) */
   --radius: 8px;
   --nav-h: 48px;
 }
@@ -26,7 +26,7 @@ html, body {
   background: var(--bg); color: var(--text); overflow: hidden;
 }
 
-/* ============================== 顶部导航 ============================== */
+/* ============================== Top navigation ============================== */
 #navbar {
   height: var(--nav-h); display: flex; align-items: center;
   justify-content: space-between; padding: 0 16px;
@@ -59,7 +59,7 @@ html, body {
   border-color: var(--accent); font-weight: 600;
 }
 
-/* ================================ 布局 ================================ */
+/* ================================ Layout ================================ */
 #app {
   display: flex; height: calc(100vh - var(--nav-h)); overflow: hidden;
 }
@@ -98,8 +98,8 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
 .hint.small { font-size: 11px; line-height: 1.5; }
 .hint b { color: var(--text); }
 
-/* ------------------------------ 风向罗盘 ------------------------------ */
-/* 【2026-10-28】罗盘缩到 118 px；右侧是"度数卡片"，可切十进制度 / 度分秒 */
+/* ------------------------------ Wind direction compass ------------------------------ */
+/* 【2026-10-28】Compass shrunk to 118 px; on the right is the degree card, switchable between decimal degrees / DMS */
 .compass { display: flex; align-items: stretch; gap: 10px; }
 .compass-dial {
   position: relative; width: 118px; height: 118px; flex: 0 0 118px;
@@ -111,31 +111,31 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
 .compass-dial .s { bottom: 5px; left: 50%; transform: translateX(-50%); }
 .compass-dial .e { right: 5px; top: 50%; transform: translateY(-50%); }
 .compass-dial .w { left: 5px; top: 50%; transform: translateY(-50%); }
-/* 指针：**穿过圆心的一条线**（直径），不是"从圆心起一根"
- * 【2026-10-30】用户指出：原来的射线在"北风"时指着 S，容易被读成"风往北吹"。
- * 改成整条直径后，线就是"来向→去向"的轴，没有歧义：
- *   · 线的上端 = 风**来自**的方位（来向，也就是输入度数）
- *   · 线的下端箭头 = 风**吹向**的方位（去向 = 来向 + 180°）
- *   · 圆心的小白点 = 观测点
+/* Needle: **a line through the circle center** (a diameter), not "a ray starting at the center"
+ * 【2026-10-30】User pointed out: the old ray pointed at S for a "north wind", easily misread as "wind blowing to the north".
+ * With a full diameter the line is the "from → to" axis, with no ambiguity:
+ *   · upper end of the line = the direction the wind **comes from** (from direction, i.e. the input degrees)
+ *   · arrow at the lower end = the direction the wind **blows to** (to direction = from direction + 180°)
+ *   · small white dot at the center = observation point
  */
 .needle {
   position: absolute; left: 50%; top: 50%;
-  width: 3px; height: 88px;                 /* 直径 88 px，贯穿圆心 */
+  width: 3px; height: 88px;                 /* diameter 88 px, through the circle center */
   margin-left: -1.5px; margin-top: -44px;
   background: linear-gradient(to bottom,
       rgba(150, 205, 255, .55), rgba(150, 205, 255, .85) 45%, var(--accent));
   border-radius: 2px;
-  transform-origin: 50% 50%;                /* 绕圆心旋转（原来绕底端） */
+  transform-origin: 50% 50%;                /* rotate around the circle center (previously around the bottom end) */
   transition: transform .18s ease-out;
 }
-/* 观测点：圆心小白点 */
+/* Observation point: small white dot at the center */
 .needle::before {
   content: ""; position: absolute; left: 50%; top: 50%;
   width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
   border-radius: 50%; background: #eaf6ff;
   box-shadow: 0 0 7px rgba(120, 200, 255, .9);
 }
-/* 箭头：只在"吹向"那一端（线的下端） */
+/* Arrow: only at the "blowing to" end (lower end of the line) */
 .needle::after {
   content: ""; position: absolute; left: 50%; bottom: -7px;
   transform: translateX(-50%);
@@ -159,7 +159,7 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
   font-variant-numeric: tabular-nums;
 }
 .dir-mode input[type="number"]:focus { outline: none; border-color: var(--accent); }
-/* 度分秒：三个窄框，整体宽度必须 ≤ 剩余宽度（面板内容 305 − 罗盘 118 − 间距 10 = 177） */
+/* DMS: three narrow boxes; total width must be ≤ remaining width (panel content 305 − compass 118 − gap 10 = 177) */
 #dir-dms { gap: 0; }
 #dir-dms input[type="number"] {
   width: 48px; font-size: 15px; padding: 3px 0;
@@ -177,7 +177,7 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
   font-size: 13.5px; color: var(--text); letter-spacing: .04em;
 }
 
-/* --------------------------- 计算参数（滑杆） --------------------------- */
+/* --------------------------- Calculation parameters (sliders) --------------------------- */
 .slider-row { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }
 .slider-row:last-of-type { margin-bottom: 0; }
 .seg-label { flex: 0 0 64px; font-size: 12px; color: var(--muted); }
@@ -187,7 +187,7 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
   font-variant-numeric: tabular-nums; color: var(--text);
 }
 
-/* ----------------------------- 预计耗时 ----------------------------- */
+/* ----------------------------- Estimated duration ----------------------------- */
 .est {
   margin: 13px 0 11px; padding: 11px 13px;
   border: 1px solid var(--line); border-radius: 9px;
@@ -202,7 +202,7 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
 .est.block { border-color: #b91c1c; }
 .est.block .est-value { color: #ef4444; }
 
-/* ------------------------------- 按钮 ------------------------------- */
+/* ------------------------------- Buttons ------------------------------- */
 button.primary, button.secondary {
   width: 100%; padding: 10px; font-size: 13.5px; cursor: pointer;
   border-radius: var(--radius); border: 1px solid transparent;
@@ -218,7 +218,7 @@ button.secondary {
 button.secondary:hover { border-color: var(--accent); color: var(--accent); }
 button.secondary.danger:hover { border-color: var(--danger); color: var(--danger); }
 
-/* ------------------------------ 开关 ------------------------------ */
+/* ------------------------------ Toggles ------------------------------ */
 .toggle {
   display: flex; align-items: center; gap: 9px;
   font-size: 13px; margin-bottom: 10px; cursor: pointer;
@@ -237,7 +237,7 @@ button.secondary.danger:hover { border-color: var(--danger); color: var(--danger
   color: var(--accent); border-color: var(--accent); background: #14212e;
 }
 
-/* ------------------------------- 状态 ------------------------------- */
+/* ------------------------------- Status ------------------------------- */
 .status { font-size: 12.5px; }
 .status-line { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
 .status-line::before {
@@ -254,7 +254,7 @@ button.secondary.danger:hover { border-color: var(--danger); color: var(--danger
 .status.done .progress .bar { background: var(--ok); }
 .status.failed .progress .bar { background: var(--danger); }
 .status.cancelled .progress .bar { background: var(--warn, #d8a24a); }
-/* 取消按钮：只在任务排队/运行中出现（见 app.js 的 setStatus） */
+/* Cancel button: appears only while the task is queued/running (see setStatus in app.js) */
 #cancel {
   width: 100%; margin-top: 8px; padding: 4px 0; font-size: 11.5px;
 }
@@ -272,7 +272,7 @@ pre#log {
   white-space: pre-wrap; word-break: break-all;
 }
 
-/* ------------------------------ 结果统计 ------------------------------ */
+/* ------------------------------ Result statistics ------------------------------ */
 table.kv { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 table.kv td { padding: 5px 0; border-bottom: 1px solid var(--line); }
 table.kv td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
@@ -286,7 +286,7 @@ table.kv tr:last-child td { border-bottom: none; }
 
 .hidden { display: none !important; }
 
-/* ------------------------------ 历史记录 ------------------------------ */
+/* ------------------------------ History ------------------------------ */
 .history-list { max-height: calc(100vh - 300px); overflow-y: auto; margin: 6px -4px 0; }
 .history-item {
   padding: 9px 10px; margin-bottom: 6px; border-radius: 6px;
@@ -307,17 +307,17 @@ table.kv tr:last-child td { border-bottom: none; }
 }
 .hi-body b { color: var(--text); font-variant-numeric: tabular-nums; }
 
-/* ------------------------------- 3D 视图 ------------------------------- */
+/* ------------------------------- 3D view ------------------------------- */
 #map-wrap { flex: 1; position: relative; overflow: hidden; background: #0b1219; }
-/* 无底图模式：底色改白。
- * 原来深色底和风场最低档的深蓝太接近，分不清"没有数据"和"低风速"；
- * 白底上一眼就能看出哪里没有数据。 */
+/* No-basemap mode: background switched to white.
+ * The old dark background was too close to the dark blue of the lowest wind field level, so "no data" and "low wind speed"
+ * were indistinguishable; on a white background it is immediately clear where there is no data. */
 #map-wrap.no-basemap { background: #ffffff; }
 #map-host { position: absolute; inset: 0; }
 #amap-container { position: absolute; inset: 0; }
 
 .legend {
-  /* 放到左下：原来在右下会被"视角"面板压住上面两行（实测截图确认）。 */
+  /* Placed bottom-left: at bottom-right it was overlapped on its top two rows by the "view" panel (confirmed with measured screenshots). */
   position: absolute; left: 14px; bottom: 54px; z-index: 600;
   background: rgba(15, 23, 32, .93); border: 1px solid var(--line);
   border-radius: var(--radius); padding: 10px 12px; font-size: 11.5px;
@@ -352,7 +352,7 @@ table.kv tr:last-child td { border-bottom: none; }
   border-radius: 6px; padding: 5px 10px; font-size: 11px; color: var(--muted);
 }
 
-/* 渲染诊断徽标 */
+/* Render diagnostic badge */
 .render-badge {
   position: absolute; right: 14px; top: 14px; z-index: 600;
   display: flex; align-items: center; gap: 7px;
@@ -367,9 +367,9 @@ table.kv tr:last-child td { border-bottom: none; }
 .render-badge.warn .rb-dot { background: var(--warn); }
 .render-badge.bad .rb-dot { background: var(--danger); }
 
-/* --------------------------- 视角（3D 球形）控制器 ---------------------------
- * 一个真正画出来的球：球体 + 经纬网 + 北向标记，拨动它就像转一个球。
- * 画布尺寸固定 108 CSS px，内部按 devicePixelRatio 放大以保证清晰。
+/* --------------------------- View (3D sphere) controller ---------------------------
+ * An actually drawn ball: sphere + graticule + north marker; dragging it is like turning a ball.
+ * Canvas size fixed at 108 CSS px, internally upscaled by devicePixelRatio for sharpness.
  */
 .view-orbit {
   position: absolute; right: 16px; bottom: 20px; z-index: 650;
@@ -398,9 +398,9 @@ table.kv tr:last-child td { border-bottom: none; }
 }
 .vo-reset:hover { color: var(--accent); border-color: var(--accent); }
 
-/* ⚠️ 用 #loading 作用域：这个类名很通用，之前登录按钮提交时也用 `.loading`
- * 做忙碌态，结果按钮被这条规则变成 position:absolute，整张卡片"翻过来"
- * （2026-10-29 实测踩过）。按钮那侧已改名 is-busy，这里再收紧一层。 */
+/* ⚠️ Scoped with #loading: this class name is very generic; the login button submit also used `.loading`
+ * for its busy state, so this rule turned the button into position:absolute and flipped the whole card
+ * (hit this in measured testing on 2026-10-29). The button side has been renamed to is-busy; this adds another layer of scoping. */
 #loading {
   position: absolute; inset: 0; z-index: 800;
   display: flex; flex-direction: column; align-items: center;
@@ -429,17 +429,17 @@ table.kv tr:last-child td { border-bottom: none; }
   color: #ffd894; border-radius: 10px; font-size: 10px; font-weight: 600;
 }
 
-/* 高德地图控件的深色适配 */
+/* Dark-theme adaptation for AMap controls */
 .amap-logo, .amap-copyright { opacity: .55; }
 
-/* ------------------------------- 窄屏 ------------------------------- */
+/* ------------------------------- Narrow screens ------------------------------- */
 @media (max-width: 860px) {
   #app { flex-direction: column; }
   #sidebar, #history-sidebar { width: 100%; min-width: 0; height: 50vh; }
   #map-wrap { height: 50vh; }
 }
 
-/* ---- 历史树木倒伏点位（2026-10-28） ---- */
+/* ---- Historical fallen-tree points (2026-10-28) ---- */
 .hint-inline { color: var(--muted); font-size: 11.5px; }
 .tree-tag {
   display: inline-block; padding: 0 5px; border-radius: 4px;
@@ -449,9 +449,9 @@ table.kv tr:last-child td { border-bottom: none; }
 #hover-info .tree-sub { margin-top: 2px; color: var(--muted); font-size: 11.5px; }
 
 /* =========================================================================
- * 登录页（2026-10-29）
- * 黑色基调 + 地球动效；标题走科技感字距/渐变，登录框是白色半透明磨砂。
- * 结构见 index.html 的 #login-screen（画布 / 品牌 / 表单 / 黑屏层）。
+ * Login page (2026-10-29)
+ * Black base tone + globe animation; the title uses tech-style letter spacing/gradient, the login box is white translucent frosted glass.
+ * See #login-screen in index.html for the structure (canvas / brand / form / black-screen layer).
  * ========================================================================= */
 :root {
   --font-tech: "Bahnschrift", "DIN Alternate", "Rajdhani", "HarmonyOS Sans SC",
@@ -459,7 +459,7 @@ table.kv tr:last-child td { border-bottom: none; }
   --login-bg: #05070c;
 }
 
-/* 未判定登录态之前：首页先藏起来，避免登录页一闪而过时露出半截首页 */
+/* Before the login state is determined: hide the home page first, so a flashing login page does not reveal half the home page */
 body.pre-auth #app, body.pre-auth #navbar { visibility: hidden; }
 body.login-open { overflow: hidden; }
 html, body { background: var(--login-bg); }
@@ -476,7 +476,7 @@ body.login-open #login-screen { display: block; }
 
 #login-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
-/* 装饰：扫描线 + 四角括号，纯 CSS，不挡点击 */
+/* Decoration: scan lines + corner brackets, pure CSS, does not block clicks */
 .login-hud {
   position: absolute; inset: 0; pointer-events: none; opacity: .5;
   background-image: repeating-linear-gradient(
@@ -493,10 +493,10 @@ body.login-open #login-screen { display: block; }
 .login-layout {
   position: relative; z-index: 2; height: 100%;
   display: flex; align-items: center; justify-content: space-between;
-  gap: 5vw; padding: 0 12vw 0 6.4vw;   /* 右侧留 12vw：登录框整体左移，填补中间的空 */
+  gap: 5vw; padding: 0 12vw 0 6.4vw;   /* keep 12vw on the right: shifts the login box left overall, filling the gap in the middle */
 }
 
-/* ------------------------------- 品牌区 ------------------------------- */
+/* ------------------------------- Brand area ------------------------------- */
 .login-brand { max-width: 46vw; transform: translateZ(0); }
 .brand-kicker {
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
@@ -529,9 +529,9 @@ body.login-open #login-screen { display: block; }
 }
 .brand-meta i { width: 3px; height: 3px; border-radius: 50%; background: rgba(90, 200, 255, .45); }
 
-/* ------------------------------ 登录框 ------------------------------
- * 2026-10-29：用户要求"半透明、能隐约看到下面的地球"。所以把白色底从 .88/.72
- * 降到 .46/.30，同时加大 blur 保持可读性；文字相应加深，输入框仍留一层白底。 */
+/* ------------------------------ Login box ------------------------------
+ * 2026-10-29: the user asked for "translucent, so the globe below is faintly visible". The white background was lowered from .88/.72
+ * to .46/.30, with a stronger blur to keep it readable; the text was darkened accordingly, and the inputs keep a white layer. */
 .login-box {
   width: min(390px, 32vw); min-width: 320px;
   padding: 28px 28px 22px; border-radius: 18px;
@@ -542,7 +542,7 @@ body.login-open #login-screen { display: block; }
   color: #06121f;
 }
 .lb-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 14px; }
-/* 用户 / 管理员 登录切换（2026-12-04） */
+/* User / admin login switch (2026-12-04) */
 .lb-tabs { display: flex; gap: 6px; margin: 0 0 18px; }
 .lb-tab {
   flex: 1; padding: 8px 0; border-radius: 9px; cursor: pointer; font-size: 12.5px;
@@ -590,7 +590,7 @@ body.login-open #login-screen { display: block; }
 .lb-submit:disabled { filter: grayscale(.25) brightness(.92); cursor: default; }
 .lb-submit.is-busy span { opacity: .55; }
 
-/* ---------------- 登录成功：按钮缩成绿球 + 白勾按笔画画出 ---------------- */
+/* ---------------- Login success: button shrinks into a green ball + white check drawn in stroke order ---------------- */
 .lb-submit { position: relative; }
 .lb-check {
   position: absolute; inset: 0; width: 100%; height: 100%;
@@ -602,14 +602,14 @@ body.login-open #login-screen { display: block; }
   stroke-dasharray: 25; stroke-dashoffset: 25;
 }
 
-/* ① 蓝色长条 → 绿色圆球（纯色扁平，2026-10-29 用户要求：不要立体感） */
+/* ① Blue bar → green circle (flat solid color; 2026-10-29 user request: no 3D look) */
 .login-box.morphing .lb-submit {
-  /* display:block 必须加：按钮默认 inline-block，margin:auto 不会水平居中，
-     球会停在卡片左边（2026-10-29 实测） */
+  /* display:block is required: the button defaults to inline-block, so margin:auto does not center it horizontally
+     and the ball stops at the left of the card (measured 2026-10-29) */
   display: block;
   width: 46px; height: 46px; min-width: 46px; padding: 0;
   margin: 6px auto 0; border-radius: 50%;
-  background: #22c55e;      /* 扁平单一绿色：无高光、无明暗、无投影、无光晕 */
+  background: #22c55e;      /* flat single green: no highlight, no shading, no shadow, no glow */
   box-shadow: none;
   transition: width .40s cubic-bezier(.32, .06, .25, 1),
               height .40s cubic-bezier(.32, .06, .25, 1),
@@ -620,7 +620,7 @@ body.login-open #login-screen { display: block; }
   opacity: 0; transition: opacity .28s ease;
 }
 
-/* ② 白勾：按笔画顺序画出（dashoffset 从整条长度收回到 0） */
+/* ② White check: drawn in stroke order (dashoffset retracts from the full length to 0) */
 .login-box.checked .lb-check { opacity: 1; transition: opacity .12s ease; }
 .login-box.checked .lb-check path { animation: lb-check .52s cubic-bezier(.5, 0, .3, 1) forwards; }
 @keyframes lb-check { from { stroke-dashoffset: 25; } to { stroke-dashoffset: 0; } }
@@ -629,7 +629,7 @@ body.login-open #login-screen { display: block; }
 .login-msg.bad { color: #b3261e; }
 .login-msg.ok { color: #0b7a45; }
 
-/* 错误时抖一下（配合 login.js 的 .shake） */
+/* Shake on error (pairs with .shake in login.js) */
 @keyframes lb-shake {
   0%, 100% { transform: translateX(0); }
   20% { transform: translateX(-7px); }
@@ -639,8 +639,8 @@ body.login-open #login-screen { display: block; }
 }
 .login-box.shake { animation: lb-shake .42s cubic-bezier(.36, .07, .19, .97); }
 
-/* 登录成功：文案与表单**缓慢**淡出（2026-10-29 用户要求：不要一下就没了）。
- * 品牌比登录框略慢一点，看起来是"逐渐让位给地球"，而不是硬切。 */
+/* Login success: the copy and the form fade out **slowly** (2026-10-29 user request: do not vanish all at once).
+ * The brand is slightly slower than the login box, so it reads as "gradually yielding to the globe" rather than a hard cut. */
 #login-screen.leaving .login-brand {
   opacity: 0; transform: translateY(-14px) scale(.985);
   transition: opacity 1.5s cubic-bezier(.32, .02, .28, 1),
@@ -655,13 +655,13 @@ body.login-open #login-screen { display: block; }
   pointer-events: none;
 }
 
-/* 黑屏转场层（压在登录页之上、首页之下） */
+/* Black-screen transition layer (above the login page, below the home page) */
 #login-black {
   position: fixed; inset: 0; z-index: 9500; background: #000;
   opacity: 0; pointer-events: none;
 }
 
-/* 窄屏：标题在上、登录框在下，地球仍从右侧露出 */
+/* Narrow screens: title on top, login box below, the globe still shows from the right */
 @media (max-width: 900px) {
   .login-layout {
     flex-direction: column; justify-content: center; align-items: flex-start;
@@ -673,10 +673,10 @@ body.login-open #login-screen { display: block; }
   .brand-meta { margin-top: 16px; }
 }
 
-/* 顶栏动作按钮（2026-11-03 出图 / 2026-11-11 使用说明）：结果统计面板里的
- * 出图按钮要滚动才能看到，所以顶栏常驻一个。
- * ⚠️ button.secondary 是 width:100%，且特异性 (0,1,1) 高于 .nav-figure (0,1,0)，
- *    所以这里用 #navbar 提权，否则顶栏被按钮撑满。 */
+/* Top bar action buttons (2026-11-03 figure export / 2026-11-11 help): the figure export button
+ * in the result stats panel requires scrolling, so one is always present in the top bar.
+ * ⚠️ button.secondary is width:100%, and its specificity (0,1,1) is higher than .nav-figure (0,1,0),
+ *    so #navbar is used here to raise specificity, otherwise the button fills the top bar. */
 #navbar .nav-figure, #navbar .nav-help {
   width: auto; flex: 0 0 auto; margin: 0 0 0 10px;
   height: 30px; padding: 0 14px;
@@ -687,13 +687,13 @@ body.login-open #login-screen { display: block; }
 #navbar .nav-figure:hover, #navbar .nav-help:hover { background: rgba(38, 160, 255, .22); }
 .nav-brand, .nav-tabs { flex: 0 0 auto; }
 
-/* 2026-11-06：当前风场 / 历史记录 挪到最右侧，与「出图工作台」并排 */
+/* 2026-11-06: current wind field / history moved to the far right, side by side with the figure workbench */
 .nav-right {
   display: flex; align-items: center; gap: 12px;
   flex: 0 0 auto; margin-left: auto;
 }
 #navbar .nav-figure, #navbar .nav-help { margin-left: 2px; }
-/* ===================== 风廓线选择（2026-11-18） ===================== */
+/* ===================== Wind profile selection (2026-11-18) ===================== */
 .profile-row { gap: 8px; }
 #profile-type {
   flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 6px;
@@ -704,7 +704,7 @@ body.login-open #login-screen { display: block; }
 #profile-type:focus { outline: none; border-color: var(--accent); }
 #btn-profile-custom { flex: 0 0 auto; }
 
-/* ================= 自定义风廓线弹窗（Excel 风格，悬挂界面） ================= */
+/* ================= Custom wind profile modal (Excel style, floating dialog) ================= */
 .pm-back {
   position: fixed; inset: 0; z-index: 9700; display: flex;
   align-items: center; justify-content: center;
@@ -783,7 +783,7 @@ body.login-open #login-screen { display: block; }
 
 .pm-err.pm-ok { color: #58c98a; }
 
-/* ===================== 修改密码弹窗（2026-11-25） ===================== */
+/* ===================== Change password modal (2026-11-25) ===================== */
 .pwd-row { margin-bottom: 10px; }
 .pwd-label { display: block; font-size: 12px; color: var(--muted); margin: 0 0 4px; }
 .pwd-input {

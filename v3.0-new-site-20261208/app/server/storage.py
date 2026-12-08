@@ -1,32 +1,36 @@
-"""保存预算与历史清理（2026-12-01 用户确认的策略）。
+"""Save budget and history cleanup (policy confirmed by the user on 2026-12-01).
 
-规则
-----
-1. **提交前预检**：估算本次结果体积 E，要求 ``可用 − E ≥ 保底``（默认 5 GB）；
-   不够就按"**复用次数最少 → 最久未被使用（LRU）**"逐个删除参考档，直到满足；
-   仍不够则**拒绝提交**（不启动计算）。
-2. **完成后的兜底**：结果落盘后若 ``可用 < 保底``，同样按上述顺序删，直到回到保底以上。
-3. **历史不设条数上限**（原来 100 条截断已去掉）。
-4. **删除单位 = 参考档**：删掉某参考档时，连带删除**同角度 + 同参数**
-   （风向 / 分辨率 / 竖向步长 / 封顶 / 风廓线）的**所有**历史条目 ——
-   包括不同风速的派生档，因为这些条目都是由它线性缩放出来的。
-5. **保护**：排队中 / 运行中的任务所在的参考档一律跳过，不删。
+Rules
+-----
+1. **Pre-submit check**: estimate this run's size E and require ``free − E ≥ reserve`` (default 5 GB);
+   if not enough, delete reference cases one by one in order "**fewest reuses first → least recently
+   used (LRU)**" until it fits; if still not enough, **reject the submission** (do not start the compute).
+2. **Post-completion fallback**: after the result is written, if ``free < reserve``, delete in the same
+   order until back above the reserve.
+3. **No count limit on history** (the former 100-entry truncation has been removed).
+4. **Deletion unit = reference case**: deleting a reference case also deletes **all** history entries with
+   the **same angle + same parameters** (wind direction / resolution / vertical step / cap / wind profile) —
+   including the derived cases at other wind speeds, because they are all linearly scaled from it.
+5. **Protection**: reference cases of queued / running jobs are always skipped, never deleted.
 
-体积估算
---------
-``格数 × (每格固定开销 + 每格每层开销 × 层数)``
+Size estimation
+---------------
+``cells × (fixed cost per cell + per-layer cost per cell × layers)``
 
-两项模型（2026-12-01 在 24.04 实例上用两次实跑标定）：
-  · 20 m / dz3 / cap150（50 层）→ 361 MB
-  · 20 m / dz6 / cap150（25 层）→ 245 MB
-反解得：每格固定 ≈ 396 B、每格每层 ≈ 14.2 B。
-只有层数项是不够的（dz6 那单按层数算会低估一半：矢量/可视化/元数据是每格固定成本）。
-余量默认 1.15；每次实跑后用 ``record_actual`` 回填真实体积，
-样本 ≥2 时改用实测比值的中位数修正，让估算随机器与数据自动收紧。
+Two-term model (calibrated on the 24.04 instance with two real runs on 2026-12-01):
+  · 20 m / dz3 / cap150 (50 layers) → 361 MB
+  · 20 m / dz6 / cap150 (25 layers) → 245 MB
+Solving gives: fixed per cell ≈ 396 B, per layer per cell ≈ 14.2 B.
+The layer term alone is not enough (for the dz6 case it would underestimate by half: vector/visualization/
+metadata are fixed per-cell costs).
+Default margin 1.15; after each real run ``record_actual`` backfills the actual size, and with
+n ≥ 2 samples the estimate is corrected by the median measured ratio, so it tightens automatically
+with the machine and the data.
 
-设计约束
---------
-本模块**不 import** ``jobs`` / ``config``，只吃传入的路径与列表，便于单测。
+Design constraint
+-----------------
+This module **does not import** ``jobs`` / ``config``; it only takes paths and lists from the caller,
+which keeps it unit-testable.
 """
 
 from __future__ import annotations
@@ -43,23 +47,23 @@ __all__ = [
     "estimate_bytes", "record_actual",
 ]
 
-BYTES_PER_CELL_FIXED = 396.0     # 每格固定开销（矢量 fgb / 可视化 / 元数据）
-BYTES_PER_CELL_LAYER = 14.2      # 每格每层开销（三维场与栅格）
+BYTES_PER_CELL_FIXED = 396.0     # fixed cost per cell (vector fgb / visualization / metadata)
+BYTES_PER_CELL_LAYER = 14.2      # per-layer cost per cell (3D field and rasters)
 DEFAULT_MIN_FREE = 5 * 1024 ** 3
 DEFAULT_SAFETY = 1.15
 
 
 class StorageError(RuntimeError):
-    """空间不足且无法腾出（由 HTTP 层转成 507）。"""
+    """Not enough space and none can be freed (the HTTP layer turns this into 507)."""
 
     def __init__(self, message: str, detail: dict | None = None) -> None:
         super().__init__(message)
         self.detail = detail or {}
 
 
-# --------------------------------------------------------------- 基础度量
+# --------------------------------------------------------------- basic metrics
 def free_bytes(path) -> int:
-    """可用字节数（不存在时退回最近的已存在父目录）。"""
+    """Free bytes (falls back to the nearest existing parent directory)."""
     p = Path(path)
     while not p.exists() and p != p.parent:
         p = p.parent
@@ -70,7 +74,7 @@ def free_bytes(path) -> int:
 
 
 def dir_bytes(path) -> int:
-    """目录占用字节数（不跟随符号链接；出错按 0 计）。"""
+    """Bytes used by a directory (does not follow symlinks; errors count as 0)."""
     p = Path(path)
     if not p.exists():
         return 0
@@ -82,7 +86,7 @@ def dir_bytes(path) -> int:
                 total += st.st_size
             except OSError:
                 pass
-        # 空的子目录也可能占块，忽略（量级可忽略）
+        # empty subdirectories may still occupy blocks; ignored (negligible magnitude)
     return total
 
 
@@ -94,21 +98,21 @@ def _median(vals):
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
-# --------------------------------------------------------------- 体积估算
+# --------------------------------------------------------------- size estimation
 def estimate_bytes(area_m2: float, res: float, dz: float, cap: float,
                    stats: dict | None = None, safety: float | None = None,
                    profile: str = "power") -> int:
-    """按网格与层数估算一次计算的产物体积（字节）。"""
+    """Estimate the output size in bytes of one run, from the grid and layer count."""
     res = max(0.5, float(res or 15))
     dz = max(0.5, float(dz or 3))
     cap = max(1.0, float(cap or 150))
     area_m2 = float(area_m2 or 0)
     if area_m2 <= 0:
-        area_m2 = 130.33e6          # 荔湾兜底值
+        area_m2 = 130.33e6          # Liwan fallback value
     cells = area_m2 / (res * res)
     layers = max(1.0, math.ceil(cap / dz))
     base = cells * (BYTES_PER_CELL_FIXED + BYTES_PER_CELL_LAYER * layers)
-    # 用实测比值修正（样本 ≥2 才启用，避免单点噪声）
+    # Correct with measured ratios (only with n ≥ 2 samples, to avoid single-point noise)
     try:
         key = _stats_key(res, dz, cap)
         rec = (stats or {}).get(key) or {}
@@ -130,7 +134,7 @@ def _stats_key(res, dz, cap) -> str:
 
 def record_actual(stats_path, res, dz, cap, actual_bytes: int,
                   estimated_bytes: int, keep: int = 20) -> dict:
-    """把一次实跑的真实体积记进统计文件，返回最新统计。"""
+    """Record the real size of one actual run into the stats file and return the latest stats."""
     stats_path = Path(stats_path)
     try:
         stats = json.loads(stats_path.read_text(encoding="utf-8"))
@@ -160,7 +164,7 @@ def record_actual(stats_path, res, dz, cap, actual_bytes: int,
     return stats
 
 
-# --------------------------------------------------------------- 参考档分组
+# --------------------------------------------------------------- reference-case grouping
 def _num(v, default=0.0):
     try:
         return float(v)
@@ -169,7 +173,7 @@ def _num(v, default=0.0):
 
 
 def group_key(entry: dict) -> tuple:
-    """参考档身份：风向 + 分辨率 + 竖向步长 + 封顶 + 风廓线（不含风速）。"""
+    """Reference-case identity: wind direction + resolution + vertical step + cap + wind profile (no wind speed)."""
     return (
         round(_num(entry.get("wind_direction")), 3),
         round(_num(entry.get("horizontal_res")), 3),
@@ -180,7 +184,7 @@ def group_key(entry: dict) -> tuple:
 
 
 class Reclaimer:
-    """按预算挑选并删除参考档（连同其派生条目）。"""
+    """Pick reference cases by budget and delete them (together with their derived entries)."""
 
     def __init__(self, runs_root, cache_root, work_dir, domain_dir,
                  min_free_bytes: int | None = None,
@@ -194,12 +198,12 @@ class Reclaimer:
                             else DEFAULT_MIN_FREE)
         self.safety = safety
         self.stats_path = self.work_dir / "size_stats.json"
-        # 允许删除的根：主库 runs/ + 派生档持久目录 work/derived/
+        # Roots allowed for deletion: main store runs/ + derived-case persistence dir work/derived/
         self.allowed_roots = [Path(p).resolve() for p in
                               (allowed_roots or
                                (self.runs_root, self.work_dir / "derived"))]
 
-    # ---------------------------------------------------------- 环境读数
+    # ---------------------------------------------------------- environment readings
     def free(self) -> int:
         return free_bytes(self.work_dir)
 
@@ -229,9 +233,9 @@ class Reclaimer:
     def runs_bytes(self) -> int:
         return dir_bytes(self.runs_root)
 
-    # ---------------------------------------------------------- 索引
+    # ---------------------------------------------------------- index
     def cache_index(self) -> dict:
-        """run_dir → {file, signature, reuse}（扫 cache 目录，量级=历史条数）。"""
+        """run_dir → {file, signature, reuse} (scans the cache dir; scale = number of history entries)."""
         idx: dict[str, dict] = {}
         if not self.cache_root.exists():
             return idx
@@ -251,9 +255,9 @@ class Reclaimer:
             }
         return idx
 
-    # ---------------------------------------------------------- 分组
+    # ---------------------------------------------------------- grouping
     def groups(self, items: list[dict]) -> dict[tuple, dict]:
-        """把历史条目按参考档身份聚合，算出每组体积/复用/新旧。"""
+        """Aggregate history entries by reference-case identity, computing size/reuse/age per group."""
         idx = self.cache_index()
         out: dict[tuple, dict] = {}
         for it in items:
@@ -273,14 +277,14 @@ class Reclaimer:
                 g["bytes"] += dir_bytes(rd)
             ci = idx.get(rd) or {}
             g["reuse"] = max(g["reuse"], int(ci.get("reuse") or 0))
-            # 最后一次被使用的时间：优先用缓存里记的，没记过就退回完成时间
+            # Last-used time: prefer the one recorded in the cache, else fall back to the finish time
             g["last_used"] = max(g["last_used"], float(ci.get("last_used") or 0.0), ts)
             g["mtime"] = max(g["mtime"], ts)
         return out
 
-    # ---------------------------------------------------------- 删除
+    # ---------------------------------------------------------- deletion
     def evict(self, group: dict, idx: dict | None = None) -> dict:
-        """删除一个参考档组：结果目录 + 缓存索引 + 历史条目（调用方写回）。"""
+        """Delete one reference-case group: result dirs + cache index + history entries (the caller writes back)."""
         idx = idx if idx is not None else self.cache_index()
         freed = 0
         dirs = []
@@ -298,7 +302,7 @@ class Reclaimer:
                 freed += dir_bytes(p)
                 shutil.rmtree(p, ignore_errors=True)
                 dirs.append(str(p))
-            # 同名附属：<id>.log、<id>__tmp
+            # Same-name attachments: <id>.log, <id>__tmp
             for extra in (p.with_suffix(".log"), Path(str(p) + "__tmp")):
                 if extra.exists():
                     freed += dir_bytes(extra)
@@ -318,10 +322,10 @@ class Reclaimer:
             "bytes": freed,
         }
 
-    # ---------------------------------------------------------- 主入口
+    # ---------------------------------------------------------- main entry
     def make_room(self, need_bytes: int, items: list[dict],
                   protect_run_dirs=(), protect_job_ids=(), reason: str = "") -> dict:
-        """腾出 ``need_bytes`` 且保证剩余 ≥ 保底；返回执行摘要（不负责写历史）。"""
+        """Free ``need_bytes`` while keeping the remainder ≥ reserve; returns a summary (does not write history)."""
         free0 = self.free()
         floor = self.min_free
         need = int(max(0, floor + max(0, int(need_bytes)) - free0))
@@ -351,9 +355,9 @@ class Reclaimer:
             if g["bytes"] <= 0 and not g["run_dirs"]:
                 continue
             cands.append(g)
-        # 复用次数少的先删；**并列时删"最久没被用过"的**（LRU），
-        # 而不是按创建时间 —— 新算出来的结果复用次数往往还是 0，
-        # 按创建时间排会误伤"刚算好、还没被用"的结果。
+        # Fewest reuses first; **on ties delete the least recently used** (LRU),
+        # not by creation time — a freshly computed result usually still has 0 reuses,
+        # and sorting by creation time would wrongly hit "just computed, not yet used" results.
         cands.sort(key=lambda g: (g["reuse"], g["last_used"]))
 
         remaining = need
@@ -368,7 +372,7 @@ class Reclaimer:
 
         summary["free_after"] = self.free()
         summary["ok"] = summary["free_after"] >= floor and remaining <= 0
-        # 若目录估算与实际有偏差，以真实可用空间为准再判一次
+        # If the directory estimate deviates from reality, re-judge by the actual free space
         if summary["free_after"] - max(0, need_bytes) >= floor:
             summary["ok"] = True
         return summary

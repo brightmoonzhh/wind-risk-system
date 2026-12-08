@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""【T1 闸门·哈希版】把 `runs/<tag>` 的 14 个产物与 `golden/<ref>.sha256` 逐条比对。
+"""【T1 gate · hash version】Compare the 14 artifacts of `runs/<tag>` against `golden/<ref>.sha256`, entry by entry.
 
-为什么需要它
-------------
-`accept15.py --ref` 比的是**基准目录**（`runs/v15_cidx_off`），而服务器该目录
-已被清空、本机也没有——只有 `golden/v15_cidx_off.sha256`（14 条哈希）在。
-T1 本质只需要"产物哈希 == 基准哈希"，所以不必重跑 27 min 基线也能判定。
-（T2 逐格比较仍需基准 `.fgb`，本工具不做；T1 过了就不需要 T2。）
+Why this is needed
+------------------
+`accept15.py --ref` compares a **baseline directory** (`runs/v15_cidx_off`); on the server it has
+been cleared and this machine lacks it too -- only `golden/v15_cidx_off.sha256` (14 hashes) is left.
+T1 in essence only needs "hash == baseline hash", so it can be judged without re-running the 27 min
+baseline. (T2 per-cell comparison still needs the baseline `.fgb`; not done here -- T1 makes it moot.)
 
-用法：
+Usage:
   python accept15_sha.py v15_w7lite
   python accept15_sha.py v15_w7lite --ref v15_cidx_off --runs runs
 
-退出码：0 = 14/14 全同；1 = 有差异或缺文件。
+Exit code: 0 = 14/14 identical; 1 = differences or missing files.
 """
 from __future__ import annotations
 

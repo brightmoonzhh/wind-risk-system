@@ -1,7 +1,7 @@
 /* ===========================================================================
- * 出图工作台（风速图 / 风险区域图）—— 2026-11-03
- * 独立覆盖层：#figure-screen，左侧工具栏 320px + 右侧预览
- * 所有尺寸以 mm 计（纸张坐标），预览按容器缩放显示
+ * Plot workbench (wind-speed map / risk-area map) — 2026-11-03
+ * Standalone overlay: #figure-screen, 320 px toolbar on the left + preview on the right
+ * All sizes are in mm (paper coordinates); the preview is scaled to its container
  * ========================================================================= */
 
 #figure-screen {
@@ -11,8 +11,8 @@
 }
 #figure-screen.open { display: flex; }
 
-/* ---------------------------------------------------------------- 顶栏 */
-/* 2026-11-06：标题居中放大，关闭按钮挪到最右并改红 */
+/* ---------------------------------------------------------------- top bar */
+/* 2026-11-06: title centred and enlarged, close button moved to the far right and made red */
 .fg-top {
   position: relative; flex: 0 0 56px; display: flex; align-items: center;
   justify-content: center; padding: 0 16px;
@@ -31,7 +31,7 @@
 }
 #fg-close:hover { background: #e04b3a; border-color: #e04b3a; }
 
-/* 图种切换：左侧工具栏最上方，横排 */
+/* Plot-type switch: horizontal row at the top of the left toolbar */
 .fg-typebar {
   display: flex; gap: 6px; margin: 0 0 14px; padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
@@ -47,22 +47,23 @@
   color: var(--accent); font-weight: 600;
 }
 
-/* ---------------------------------------------------------------- 主体 */
+/* ---------------------------------------------------------------- body */
 .fg-body { flex: 1; display: flex; min-height: 0; }
 
 .fg-side {
   flex: 0 0 320px; min-width: 320px; overflow-y: auto;
   border-right: 1px solid var(--line); background: #0f1822;
   padding: 12px 12px 40px;
-  /* 2026-11-11 用户要求：不显示侧边滚动条（仍可滚轮上下滚）。
-   * 原来风速图内容更高、出现滚动条，吃掉十几像素，把"＋图例"挤到第二行，
-   * 两图侧栏看起来宽度不一样。 */
+  /* 2026-11-11 request: hide the sidebar scrollbar (wheel scrolling still works).
+   * The wind-speed map used to be taller and showed a scrollbar, which ate a dozen
+   * pixels, pushed the "+ legend" button onto a second row and made the two sidebars
+  * look different in width. */
+  -ms-overflow-style: none;     /* old Edge */
   scrollbar-width: none;        /* Firefox */
-  -ms-overflow-style: none;     /* 旧 Edge */
 }
 .fg-side::-webkit-scrollbar { width: 0; height: 0; }   /* Chrome / Edge */
 
-/* 组件按钮：四个等分一行，不换行 */
+/* Component buttons: four per row, equal width, no wrapping */
 #fg-add { flex-wrap: nowrap; }
 #fg-add button {
   flex: 1 1 0; min-width: 0; padding: 0 4px; font-size: 11.5px;
@@ -93,7 +94,7 @@
 .fg-btns button:hover { border-color: var(--accent); color: var(--accent); }
 .fg-btns button.on { background: rgba(38,160,255,.16); border-color: var(--accent); color: var(--accent); }
 
-/* 等级表 */
+/* Legend table */
 .fg-levels { display: flex; flex-direction: column; gap: 4px; }
 .fg-lv {
   display: grid; grid-template-columns: 18px 1fr 52px 62px 22px;
@@ -122,7 +123,7 @@
   font-family: ui-monospace, Consolas, monospace;
 }
 
-/* ---------------------------------------------------------------- 预览 */
+/* ---------------------------------------------------------------- preview */
 .fg-stage {
   flex: 1; min-width: 0; position: relative; overflow: hidden;
   background:
@@ -133,8 +134,9 @@
     #182129;
   display: flex; align-items: center; justify-content: center;
 }
-/* 画布铺满预览区，本身**透明**：纸张的白色/阴影/描边改在 canvas 里画，
- * 这样缩放/平移时"一张纸"始终清楚（2026-11-05 用户反馈：纸的轮廓没了） */
+/* The canvas fills the preview area and is **transparent**: the paper's white fill,
+ * shadow and border are drawn inside the canvas, so the "sheet" stays crisp when
+ * zooming/panning (2026-11-05 feedback: the paper outline had disappeared). */
 #fg-canvas {
   display: block; background: transparent;
   cursor: default;
@@ -150,7 +152,7 @@
 }
 .fg-loading.hidden { display: none; }
 
-/* ---------------------------------------------------------------- 组件层 */
+/* ---------------------------------------------------------------- component layer */
 #fg-canvas { cursor: default; touch-action: none; }
 #fg-canvas.picking { cursor: crosshair; }
 #fg-editor {
@@ -163,7 +165,7 @@
 }
 #fg-editor.on { display: block; }
 
-/* 选中组件的属性条 */
+/* Property bar of the selected component */
 .fg-props { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   padding: 8px; border: 1px solid var(--line); border-radius: 6px;
   background: #131e28; margin-bottom: 8px; }
@@ -178,7 +180,7 @@
 .fg-props button:hover { border-color: var(--accent); color: var(--accent); }
 .fg-props button.on { background: rgba(38,160,255,.16); border-color: var(--accent); color: var(--accent); }
 .fg-props .sep { width: 1px; height: 20px; background: var(--line); }
-/* 预览缩放条（2026-11-05）：画布铺满预览区，可滚轮缩放 / 空格或中键平移 */
+/* Preview zoom bar (2026-11-05): canvas fills the preview, wheel to zoom, space/middle-drag to pan */
 #fg-canvas { width: 100%; height: 100%; }
 #fg-canvas.panning { cursor: grabbing; }
 .fg-zoombar {
@@ -197,7 +199,7 @@
   min-width: 44px; text-align: center; font-size: 11.5px; color: var(--muted);
   font-family: ui-monospace, Consolas, monospace;
 }
-/* 浮动字体工具条（2026-11-05）：编辑文字时贴着文本框显示，像 Word 的浮动栏 */
+/* Floating font toolbar (2026-11-05): shown next to the text box while editing, like Word */
 #fg-fmtbar {
   position: absolute; z-index: 7; display: flex; align-items: center; gap: 5px;
   padding: 5px 8px; border-radius: 8px;
@@ -224,13 +226,13 @@
 #fg-fmtbar button.on { background: rgba(38,160,255,.18); border-color: var(--accent); color: var(--accent); }
 #fg-fmtbar .sep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
 
-/* 建筑模型勾选项 */
+/* Building-model checkbox item */
 .fg-check {
   display: flex; align-items: center; gap: 7px; margin: 0 0 8px;
   font-size: 12px; color: var(--fg); cursor: pointer;
 }
 .fg-check input { width: 14px; height: 14px; accent-color: var(--accent); }
-/* 勾选 + 右侧数值（2026-11-18：树点半径） */
+/* Checkbox + numeric value on the right (2026-11-18: tree-marker radius) */
 .fg-check-line { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
 .fg-check-line .fg-check { margin: 0; flex: 0 1 auto; }
 .fg-num {

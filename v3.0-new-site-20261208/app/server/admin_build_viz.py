@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""离线重建站点可视化产物（无需启动 Web 服务）。
+"""Offline rebuild of site visualization artifacts (no Web service needed).
 
-用途
-----
-* 换机器 / 换数据后，先把 `config/domain_buildings.fgb` 准备好，然后跑：
+Purpose
+-------
+* After changing machines / data, first prepare `config/domain_buildings.fgb`, then run:
       python admin_build_viz.py --config-dir /opt/liwan/work/config
-* 只重建 3D 建筑：`--only buildings`；只重建某任务格网：`--grid <job_id>`
+* Rebuild only the 3D buildings: `--only buildings`; rebuild one job's grid: `--grid <job_id>`
 
-产物
-----
-    config/buildings_3d.bld.json     前端 3D 视图（WGS84 体块）
-    runs/<job>/viz/grid.grd(.json)   前端格子图（可选，--grid）
+Artifacts
+---------
+    config/buildings_3d.bld.json     frontend 3D view (WGS84 blocks)
+    runs/<job>/viz/grid.grd(.json)   frontend cell grid (optional, --grid)
 
-为什么要有它：3D 模型与格网都是"懒生成"的派生数据，服务器换机/清缓存后
-要么等第一个用户点开，要么用这个脚本一次补齐。
+Why it exists: the 3D model and the grid are 'lazily generated' derived data;
+after a server move / cache wipe, either wait for the first user to open them,
+or fill them all in at once with this script.
 """
 
 from __future__ import annotations
@@ -30,10 +31,11 @@ if str(_HERE.parent) not in sys.path:
 
 
 def _load_dotenv() -> None:
-    """若 `LW_WORK_DIR` 没设，尝试读站点根目录的 `.env`（systemd 用的那份）。
+    """If `LW_WORK_DIR` is unset, try reading the site root `.env` (the one systemd uses).
 
-    坑：`config.py` 的路径是从 `app/server` 反推的，脚本直接跑会落到
-    `app/work/config`（而不是站点真实的 `work/config`）——除非带上 `.env`。
+    Pitfall: `config.py` derives its paths by going back up from `app/server`, so
+    running the script directly lands on `app/work/config` (not the site's real
+    `work/config`) — unless `.env` is loaded.
     """
     import os
     if os.environ.get("LW_WORK_DIR"):

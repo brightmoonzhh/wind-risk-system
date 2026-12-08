@@ -1,21 +1,21 @@
 # -*- coding: utf-8 -*-
-"""【R1 · 验收闸门 B】15 m 两级验收：T1 逐字节 + T2 逐格 ≤0.01 m/s。
+"""【R1 · Acceptance gate B】15 m two-level acceptance: T1 byte-identical + T2 per-cell ≤0.01 m/s.
 
-用法：
-  python accept15.py <new_tag>                       # 与 v15_cidx_off 比
+Usage:
+  python accept15.py <new_tag>                       # compare with v15_cidx_off
   python accept15.py <new_tag> --ref v15_cidx_off
-  python accept15.py r4_xxx --ref r4_DEFAULT --runs runs      # 本机 4 m 自检
+  python accept15.py r4_xxx --ref r4_DEFAULT --runs runs      # local 4 m self-check
 
-判定（D1）：
-  T1  14 个产物 SHA256 全同 → PASS；否则 FAIL（并逐条列出）
-  T2  最终风场 `z1_5/urock_output.fgb` 按 ID_POINT 对齐，
-      |ΔHWS| 的最大值 ≤ 0.01 → PASS；
-      同时给出 >0.01 的格数、分位数、最差格，以及 HWD 环形差 / VWS / WS、全场 npz 的 max|Δ|
+Criteria (D1):
+  T1  all 14 artifacts share the same SHA256 → PASS; otherwise FAIL (each one listed)
+  T2  final wind field `z1_5/urock_output.fgb` aligned by ID_POINT,
+      max |ΔHWS| ≤ 0.01 → PASS;
+      also report the cell count with >0.01, the quantiles, the worst cells, plus HWD circular difference / VWS / WS and the max|Δ| of the full-field npz
 
-退出码：
-  0 = T1 与 T2 全过
-  2 = T1 过但 T2 有格 > 0.01（**需上报用户裁决**）
-  1 = T1 不过（或文件缺失/读不了）
+Exit codes:
+  0 = T1 and T2 both pass
+  2 = T1 passes but some T2 cells are > 0.01 (**needs user decision**)
+  1 = T1 fails (or a file is missing/unreadable)
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ ZONES = ["CAVITY", "CAVITY_BACKWARD", "DISPLACEMENT", "DISPLACEMENT_VORTEX",
 ARTIFACTS = (["z1_5/urock_output.fgb"]
              + ["Rockle_zones/%s.geojson" % z for z in ZONES]
              + ["grid_meta.json", "solver_fields.npz"])
-HWS_TOL = 0.01          # m/s，D1 定的逐格闸门
+HWS_TOL = 0.01          # m/s, per-cell gate fixed by D1
 
 
 def sha256(p: Path) -> str:
@@ -63,7 +63,7 @@ def compare_files(base: Path, new: Path) -> tuple[int, list[str]]:
 
 
 def read_fgb(path: Path) -> dict[str, np.ndarray]:
-    """读 `z1_5/urock_output.fgb` → {字段名: 数组}（按 ID_POINT 排序）。"""
+    """Read `z1_5/urock_output.fgb` → {field name: array} (sorted by ID_POINT)."""
     from osgeo import ogr                       # noqa: PLC0415
     ogr.UseExceptions()
     ds = ogr.Open(str(path))
@@ -81,7 +81,7 @@ def read_fgb(path: Path) -> dict[str, np.ndarray]:
     for n in names:
         arr = np.array(cols[n], dtype=np.float64)
         out[n] = arr
-    # 按 ID_POINT 对齐
+    # align by ID_POINT
     if "ID_POINT" in out:
         order = np.argsort(out["ID_POINT"])
         out = {k: v[order] for k, v in out.items()}
@@ -138,7 +138,7 @@ def compare_cells(base: Path, new: Path) -> tuple[bool, dict]:
                  else B[extra] - A[extra])
             stats(extra, d, " °" if extra == "HWD" else " m/s")
 
-    # 全场 npz（37.9M 格）作为附加信息
+    # full-field npz (37.9M cells) as supplementary information
     nb, nn = base / "solver_fields.npz", new / "solver_fields.npz"
     if nb.exists() and nn.exists():
         try:

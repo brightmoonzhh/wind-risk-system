@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""冻结/校验"黄金哈希清单"（R1）。
+"""Freeze/verify the "golden hash manifest" (R1).
 
-用法：
-  python freeze_golden.py dump  <run_dir> <out_name>     # 生成 golden/<out_name>.sha256
-  python freeze_golden.py check <run_dir> <out_name>     # 用清单校验一个目录
-  python freeze_golden.py list                           # 列出已有清单
+Usage:
+  python freeze_golden.py dump  <run_dir> <out_name>     # generate golden/<out_name>.sha256
+  python freeze_golden.py check <run_dir> <out_name>     # verify a directory with the manifest
+  python freeze_golden.py list                           # list existing manifests
 
-清单格式（文本，一行一个）：
-  <sha256>  <相对路径>
-只收录 14 个验收产物（与 accept15.py 同一份清单）。
+Manifest format (text, one per line):
+  <sha256>  <relative path>
+Only the 14 acceptance artifacts are collected (same list as accept15.py).
 """
 from __future__ import annotations
 
