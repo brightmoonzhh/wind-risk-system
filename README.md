@@ -27,6 +27,24 @@ deploy/         systemd / 环境变量模板
 install.sh / check_env.sh / smoke_test.sh   部署与自检脚本
 ```
 
+## 界面截图
+
+### 登录（用户 / 管理员双入口）
+
+![登录页](docs/screenshots/01-login.png)
+
+### 3D 地图（风场 + 建筑体块 + 倒伏树木点位）
+
+![地图](docs/screenshots/02-map.jpg)
+
+> 地图底图 © 高德地图，此处仅作界面示意；程序运行时需自行配置 Key，未配置则降级为无底图模式。
+
+### 管理后台（V3.0）
+
+| 账号管理 | 历史记录管理 |
+|---|---|
+| ![账号管理](docs/screenshots/03-admin-accounts.png) | ![历史记录](docs/screenshots/04-admin-history.png) |
+
 ## 数据说明（重要）
 
 本仓库**不含**任何业务数据。缺少数据时：
